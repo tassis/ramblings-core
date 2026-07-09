@@ -16,6 +16,7 @@ import { findSimplePathArchiveCandidate, decideSimplePathArchiveEligibility, per
 
 const RAMBLINGS_DIR = ".ramblings"
 const PLANS_DIR = path.posix.join(RAMBLINGS_DIR, "plans")
+const MISSIONS_DIR = path.posix.join(RAMBLINGS_DIR, "missions")
 const CHECKLISTS_DIR = path.posix.join(RAMBLINGS_DIR, "checklists")
 const HANDOFFS_DIR = path.posix.join(RAMBLINGS_DIR, "handoffs")
 const ARCHIVE_DIR = path.posix.join(RAMBLINGS_DIR, "archive")
@@ -231,13 +232,20 @@ async function readChecklistCandidates(projectRoot: string) {
 }
 
 async function readPlanCandidates(projectRoot: string) {
-  const planDir = path.join(projectRoot, PLANS_DIR)
-  const planFiles = await listFilesSafe(planDir, ".md")
+  const planRoot = path.join(projectRoot, PLANS_DIR)
+  const missionRoot = path.join(projectRoot, MISSIONS_DIR)
+  const planFiles = await collectMarkdownFiles(planRoot, PLANS_DIR)
+  const missionPlanFiles = await collectMarkdownFiles(missionRoot, MISSIONS_DIR)
+  const allPlanFiles = [...planFiles, ...missionPlanFiles]
   const candidates: StartWorkPlanCandidate[] = []
 
-  for (const planFile of planFiles) {
-    const absolutePath = path.join(planDir, planFile)
+  for (const planFile of allPlanFiles) {
+    const absolutePath = path.join(projectRoot, planFile)
     const relativePlanPath = toProjectRelative(projectRoot, absolutePath)
+
+    if (!isPlanFileCandidate(relativePlanPath)) {
+      continue
+    }
 
     if (isArchivedRamblingsPath(relativePlanPath)) {
       continue
@@ -255,10 +263,22 @@ async function readPlanCandidates(projectRoot: string) {
       planPath: relativePlanPath,
       checklistPath: null,
       handoffPath: handoff?.path ?? null,
+      missionPath: inferMissionPath(relativePlanPath),
     })
   }
 
   return candidates
+}
+
+function isPlanFileCandidate(planPath: string) {
+  const normalized = normalizeRamblingsRelativePath(planPath)
+  const basename = path.basename(normalized).toLowerCase()
+
+  if (basename === "mission.md") {
+    return false
+  }
+
+  return true
 }
 
 function isCompletedPlan(planText: string) {
@@ -317,11 +337,49 @@ function inferCleanupState(checklist: StartWorkChecklistState): "completed" | "c
   return hasCancelledWorkUnit(checklist) ? "cancelled" : "completed"
 }
 
+function inferMissionPath(planPath: string) {
+  const normalized = normalizeRamblingsRelativePath(planPath)
+
+  if (!normalized.startsWith(`${MISSIONS_DIR}/`)) {
+    return null
+  }
+
+  const missionParts = normalized.substring(MISSIONS_DIR.length).replace(/^\//, "").split("/")
+  if (missionParts.length < 1 || missionParts[0].length === 0) {
+    return null
+  }
+
+  return `${MISSIONS_DIR}/${missionParts[0]}/mission.md`
+}
+
+async function collectMarkdownFiles(directory: string, relativePrefix: string) {
+  try {
+    const entries = await readdir(directory, { withFileTypes: true })
+
+    const candidates: string[] = []
+    for (const entry of entries) {
+      const absolutePath = path.join(directory, entry.name)
+      const relativePath = path.posix.join(relativePrefix, entry.name)
+
+      if (entry.isDirectory()) {
+        candidates.push(...(await collectMarkdownFiles(absolutePath, relativePath)))
+      } else if (entry.isFile() && entry.name.endsWith(".md")) {
+        candidates.push(relativePath)
+      }
+    }
+
+    return candidates
+  } catch {
+    return [] as string[]
+  }
+}
+
 function stripCleanupState(candidate: StartWorkArchiveCandidate): StartWorkPlanCandidate {
   return {
     planPath: candidate.planPath,
     checklistPath: candidate.checklistPath,
     handoffPath: candidate.handoffPath,
+    missionPath: inferMissionPath(candidate.planPath),
   }
 }
 

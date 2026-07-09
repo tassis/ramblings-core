@@ -6,7 +6,8 @@ import {
 } from "../start-work/continuation"
 
 export const startWork = {
-  description: "Start or resume execution from the active unfinished plan, after archive-first cleanup of completed/cancelled work",
+  description:
+    "Start or resume execution from the active unfinished checklist-backed plan, including mission-linked resumptions, after archive-first cleanup",
   template: `Role: execution-entry contract for /start-work.
 Use ramblings-implementing-plans in project-root .ramblings/ only.
 
@@ -20,11 +21,16 @@ Core:
 - start or resume; do not assume a fresh run.
 - archive-first startup cleanup is required: completed/cancelled units are archived (and active-area copies cleaned) before unfinished execution resumes.
 - if archive-first cleanup is unsafe, ambiguous, conflicts with source-of-truth, or cannot be validated, stop and ask user.
-- ignore .ramblings/archive/** during active discovery; treat it as historical record only.
+
+Execution truth rule:
+- The active checklist is runtime truth for execution/resumption.
+- Mission artifacts are context only.
+- ignore .ramblings/archive/** during active discovery; archives are history only.
 
 Source-of-truth:
 - locate the project-root .ramblings/ checklist/plan artifact only.
 - choose checklist first, then plan status, then handoff when they disagree.
+- if a checklist links to a mission-backed plan, follow the linked checklist path and treat mission context as informational only.
 - if multiple active unfinished candidates or an unresolved conflict exists, ask user.
 
 Execution:

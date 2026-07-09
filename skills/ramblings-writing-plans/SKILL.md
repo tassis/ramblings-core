@@ -12,6 +12,7 @@ Write concise implementation plans for **existing projects** (not greenfield spe
 - Use for maintenance work where behavior is already in place.
 - **Brief-first by default.** Plan only when implementation-ready, explicitly requested, or explicitly accepted.
 - This is a maintenance contract: prioritize safety over novelty in imperfect projects.
+- If the work is multi-phase alignment work, route phase-structure decisions to `ramblings-writing-missions` and keep this skill for concrete implementation planning.
 
 ## Output artifacts
 
@@ -59,6 +60,7 @@ If one of these fits, use it instead of inventing a synonym. Add a new tag only 
 
 - Explicit request first: follow user direction for handoff (e.g., execute, investigate, or delegate).
 - Then checklist task metadata: when task metadata clearly maps to a specialized lane, route there first.
+- When evaluating or drafting a new plan, check for an active related mission first and use it for phase alignment and decision history.
 - Then conservative inference: if work is already sequenced and checklist-ready -> `ramblings-implementing-plans`; if not implementation-ready -> `ramblings-brainstorming`.
 - Otherwise keep using this core planning skill as fallback.
 
@@ -77,13 +79,25 @@ Every plan must start with:
 **Current Risk:** [what is uncertain or dangerous]
 **Approach:** [2-4 sentences]
 **Verification Strategy:** [tests, reproduction, manual checks]
+**Parent Mission:** [required when planning inside a mission]
+**Parent Phase:** [required when planning inside a mission]
 
 ---
 
 **Execution State:** `.ramblings/checklists/YYYY-MM-DD-<topic>.yaml`
 ```
 
-The checklist is the source of **live execution state**; the plan is planning intent + risk + recommendations.
+The checklist is the live execution truth (`status`, `next_action`, blockers, timestamps); the plan is planning intent + risk + recommendations.
+
+For mission-linked work, include explicit context fields:
+
+- **Parent Mission:** [mission title]
+- **Parent Phase:** [phase name]
+
+These are context only and never replace checklist truth for execution/resumption.
+
+When planning inside an active mission, use the mission to keep the new plan aligned with the current phase, prior decisions, and related work, but do not treat the mission as execution state.
+Do not author mission section structures in this skill; mission format and required sections are defined in `ramblings-writing-missions`.
 
 ### Plan body must include
 
@@ -142,6 +156,7 @@ The checklist is the source of **live execution state**; the plan is planning in
 4. State exactly which tests run; if unavailable, state manual checks explicitly.
 5. Do not over-design; this is maintenance planning.
 6. Every task is complete only after verification passes and the checklist is updated.
+7. For mission-linked work, include **Parent Mission** and **Parent Phase** in plan header or task notes; they are context-only and must not be treated as execution state.
 
 ## No-placeholder rule
 

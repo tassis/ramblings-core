@@ -1,11 +1,13 @@
 ---
 name: ramblings-brief-writing
-description: Discussion brief writing, direction capture, planning input, pre-plan artifact. Use when the user has converged enough on a direction to write down the chosen approach before implementation planning. Save brief artifacts under .ramblings/briefs/ and do not assume implementation starts immediately.
+description: Discussion brief writing, direction capture, and planning input. Use when direction is converged enough to record the chosen approach before implementation planning. Save brief artifacts under .ramblings/briefs/ and do not assume implementation starts immediately.
 ---
 
 # Ramblings Brief Writing
 
 Use this skill for converged decisions: turn discussion output into a **planning-input brief**, not an execution plan.
+
+Mission-backed details may be referenced as context, but never as execution state.
 
 ## Principle
 - Trigger only when direction is chosen, not when still exploring.
@@ -56,7 +58,7 @@ Create: `.ramblings/briefs/YYYY-MM-DD-<topic>.md` (unless the user explicitly wa
 - Explicit request wins: obey user intent to go to planning/execution phases.
 - Then use `Tags` / `Suggested Capability`: if they point to a specialized-lane domain, try that first.
 - Then infer from shape: if discussion is still exploratory, route back to `ramblings-brainstorming`.
-- Otherwise keep this as the core brief-writing fallback.
+- If converged and phased/coordination-heavy, route to `ramblings-writing-missions` first; otherwise this remains the brief-writing fallback.
 
 ## Specialized topics (compact)
 - **DSL/language design**: target users, authoring style, syntax shape, valid-input examples, compatibility/parsing constraints, intentional non-goals.
@@ -68,4 +70,4 @@ Create: `.ramblings/briefs/YYYY-MM-DD-<topic>.md` (unless the user explicitly wa
 - stakeholder approval artifacts
 - direct bug triage
 
-Stop after producing the brief. If the user is ready to plan implementation, route to `ramblings-writing-plans`.
+Stop after producing the brief. If the user is ready to execute implementation planning, route to `ramblings-writing-plans`.

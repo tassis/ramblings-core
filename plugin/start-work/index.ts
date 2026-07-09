@@ -14,6 +14,7 @@ import { inferStartWorkSkillSuggestion } from "./skill-suggestion"
 export interface StartWorkLoopState {
   checklistPath: string
   checklist: StartWorkChecklistState
+  missionPath: string | null
   taskSelection: StartWorkTaskSelection
   continuation: StartWorkContinuation
   skillSuggestion?: StartWorkSkillSuggestion
@@ -60,6 +61,7 @@ export async function resolveStartWorkLoop(
 
   return {
     checklistPath: artifactResolution.candidate.checklistPath,
+    missionPath: artifactResolution.candidate.missionPath ?? null,
     checklist: artifactResolution.checklist,
     taskSelection,
     continuation,
@@ -69,7 +71,21 @@ export async function resolveStartWorkLoop(
 }
 
 function getActiveTaskSuggestion(taskSelection: StartWorkTaskSelection): StartWorkSkillSuggestion | undefined {
-  if (taskSelection.kind === "task" || taskSelection.kind === "waiting" || taskSelection.kind === "blocked") {
+  if (taskSelection.kind === "task") {
+    const suggestion = inferStartWorkSkillSuggestion(taskSelection.task)
+
+    if (suggestion) {
+      return suggestion
+    }
+
+    return undefined
+  }
+
+  if (taskSelection.kind === "waiting" || taskSelection.kind === "blocked") {
+    if (!taskSelection.task) {
+      return undefined
+    }
+
     const suggestion = inferStartWorkSkillSuggestion(taskSelection.task)
 
     if (suggestion) {

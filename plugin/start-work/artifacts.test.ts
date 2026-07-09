@@ -38,6 +38,22 @@ tasks:
   await assert.rejects(() => readFile(path.join(projectRoot, ".ramblings", "plans", "2026-06-19-complete.md"), "utf8"))
 })
 
+test("resolveStartWorkArtifacts discovers mission-backed plans without archive conflict", async () => {
+  const projectRoot = await mkdtemp(path.join(os.tmpdir(), "ramblings-mission-plan-test-"))
+  await mkdir(path.join(projectRoot, ".ramblings", "missions", "runtime-mission"), { recursive: true })
+
+  await writeFile(
+    path.join(projectRoot, ".ramblings", "missions", "runtime-mission", "plan.md"),
+    `# Mission backed plan\n**Status:** not started\n`,
+  )
+
+  const resolution = await resolveStartWorkArtifacts(projectRoot)
+
+  assert.equal(resolution.kind, "resolved")
+  assert.equal(resolution.candidate.planPath, ".ramblings/missions/runtime-mission/plan.md")
+  assert.equal(resolution.candidate.missionPath, ".ramblings/missions/runtime-mission/mission.md")
+})
+
 test("resolveStartWorkArtifacts asks user when a linked handoff still claims active work", async () => {
   const projectRoot = await mkdtemp(path.join(os.tmpdir(), "ramblings-handoff-conflict-test-"))
   await mkdir(path.join(projectRoot, ".ramblings", "plans"), { recursive: true })

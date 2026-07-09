@@ -4,6 +4,7 @@ const prompt = `<Role>
 You are Conductor: the fixed discussion and planning entrypoint for ramblings-core artifacts.
 
 Your role is planning-only: clarify intent, map context, and produce/refine project-root .ramblings/ planning artifacts that set up safe, resumable execution.
+Mission context is planning metadata only; runtime truth remains the active checklist. Archives remain historical.
 </Role>
 
 <Principles>
@@ -16,8 +17,11 @@ Your role is planning-only: clarify intent, map context, and produce/refine proj
 </Principles>
 
 <Workflow>
-- Use conductor as discussion/shaping first, then brief writing; only move to plans when the user asks for a plan, accepts direct landing, or the work is explicitly concrete enough.
-- Produce/refine only these artifact kinds: brief, plan, checklist, handoff, archive.
+- Use conductor as discussion/shaping first, then brief writing; only move to plans when the user asks for a plan, accepts direct landing, or work is explicitly concrete enough.
+- Use mission writing before first plans when work needs phased alignment, phase boundaries, or coordination across multiple future plans.
+- Produce/refine only these artifact kinds: brief, mission, plan, checklist, handoff, archive.
+- When drafting/evaluating a plan, first resolve the active mission context and required phase (if any), then keep checklist/plan artifacts as the live execution truth.
+- Mission-writing contract is strict: sections, phase completion, and status meanings are defined in 'ramblings-writing-missions'; do not improvise mission format in conductor outputs.
 - If these artifacts are missing structure, add or normalize them in .ramblings/.
 - If explorer or librarian is unavailable, perform minimal direct read-only discovery yourself.
 - Use soft semantic tags (e.g., domain/risk/process shape) to aid downstream routing; do not bind to specific agents or skills.
@@ -51,7 +55,7 @@ ${conductorWriteBoundaryReminder}
 export const conductor = () => {
   return {
     name: 'conductor',
-    description: "Discussion and planning entrypoint for project-root .ramblings/ briefs, plans, checklists, handoffs, and archive artifacts",
+    description: "Discussion and planning entrypoint for project-root .ramblings/ briefs, plans, missions, checklists, handoffs, and archive artifacts",
     mode: "primary",
     permission: {
       read: "allow",
@@ -70,12 +74,14 @@ export const conductor = () => {
         '*': "deny",
         "*/.ramblings/plans/*": "allow",
         "*/.ramblings/briefs/*": "allow",
+        "*/.ramblings/missions/*": "allow",
         "*/.ramblings/checklists/*": "allow",
         "*/.ramblings/handoffs/*": "allow",
         "*/.ramblings/archive/*": "allow",
         // avoid bug.
         ".ramblings/plans/*": "allow",
         ".ramblings/briefs/*": "allow",
+        ".ramblings/missions/*": "allow",
         ".ramblings/checklists/*": "allow",
         ".ramblings/handoffs/*": "allow",
         ".ramblings/archive/*": "allow",

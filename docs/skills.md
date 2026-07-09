@@ -8,6 +8,7 @@ For command-first entrypoints, see [`docs/commands.md`](commands.md).
 
 - [`ramblings-brainstorming`](../skills/ramblings-brainstorming/SKILL.md)
 - [`ramblings-brief-writing`](../skills/ramblings-brief-writing/SKILL.md)
+- [`ramblings-writing-missions`](../skills/ramblings-writing-missions/SKILL.md)
 - [`ramblings-writing-plans`](../skills/ramblings-writing-plans/SKILL.md)
 - [`ramblings-implementing-plans`](../skills/ramblings-implementing-plans/SKILL.md)
 - [`ramblings-handoff`](../skills/ramblings-handoff/SKILL.md)
@@ -19,6 +20,7 @@ For command-first entrypoints, see [`docs/commands.md`](commands.md).
 
 - shape options / discuss → `ramblings-brainstorming`
 - shape converged → `ramblings-brief-writing`
+- need phased coordination/context contract → `ramblings-writing-missions`
 - need implementation tasks → `ramblings-writing-plans`
 - execute plan → `ramblings-implementing-plans`
 - transfer context → `ramblings-handoff`

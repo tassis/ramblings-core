@@ -52,6 +52,7 @@ export interface StartWorkPlanCandidate {
   planPath: string
   checklistPath: string | null
   handoffPath: string | null
+  missionPath?: string | null
 }
 
 export interface StartWorkArchiveCandidate {
@@ -158,6 +159,7 @@ export interface StartWorkResolveToolMetadata {
   artifactResolutionKind: StartWorkArtifactResolutionKind
   checklistPath: string | null
   planPath: string | null
+  missionPath?: string | null
   taskSelectionKind?: StartWorkTaskSelection["kind"]
   continuationKind: StartWorkContinuationKind
   activeTaskId: string | null

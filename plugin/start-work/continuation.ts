@@ -5,7 +5,8 @@ import {
   type StartWorkTaskSelection,
 } from "./types"
 
-export const executionOrchestratorContract = "- /start-work should route to a dedicated execution orchestrator, not the planning-only conductor"
+export const executionOrchestratorContract =
+  "- /start-work should route to a dedicated execution orchestrator, not the planning-only conductor"
 
 export const firstIterationSequentialPolicy = [
   "- first iteration policy: one active task at a time",
@@ -17,6 +18,7 @@ export const firstIterationSequentialPolicy = [
 export const continuationOutcomeContract = [
   "- continuation outcomes are explicit: continue, waiting, blocked, replanning, done, or ask-user",
   "- after each terminal result, reconcile first, verify second, then choose exactly one continuation outcome",
+  "- when mission-linked execution is active, use the checklist as the only source of resumable execution truth; do not treat mission files as live state.",
 ].join("\n")
 
 export interface StartWorkContinuationInput {

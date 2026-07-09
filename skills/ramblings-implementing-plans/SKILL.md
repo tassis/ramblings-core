@@ -6,6 +6,7 @@ description: Execute an existing `.ramblings` plan as the workflow orchestrator:
 # Ramblings Implementing Plans
 
 Use this skill only when a plan has already been resolved and there is a checklist-directed execution target.
+Mission-linked work follows a single rule: mission artifacts are context only; the active checklist remains the execution truth.
 
 It is execution-orchestration guidance, not planning discovery and not a generic coding persona.
 
@@ -16,6 +17,8 @@ It is execution-orchestration guidance, not planning discovery and not a generic
 - If checklist state is missing or unclear, normalize it first before broad execution.
 - The checklist is the current execution truth (`status`, `next_action`, blockers, timestamps).
 - It is execution-state, not a durable orchestration ledger.
+- Mission-linked execution is resumable from the same active checklist path used for direct plans.
+- Do not route active execution through missions/archives when the checklist is still active and runnable.
 
 ### 2) Small verified slices
 - One active task at a time by default.
