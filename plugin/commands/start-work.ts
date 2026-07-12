@@ -2,7 +2,9 @@ import { hookReturnReminder, schedulerReminder } from "../reminders"
 import {
   continuationOutcomeContract,
   executionOrchestratorContract,
+  orchestratorModeResetContract,
   firstIterationSequentialPolicy,
+  routeOutBoundaryContract,
 } from "../start-work/continuation"
 
 export const startWork = {
@@ -16,6 +18,10 @@ ${schedulerReminder}
 ${hookReturnReminder}
 
 ${executionOrchestratorContract}
+
+${routeOutBoundaryContract}
+
+${orchestratorModeResetContract}
 
 Core:
 - start or resume; do not assume a fresh run.

@@ -1,6 +1,6 @@
 import { test } from "bun:test"
 import * as assert from "node:assert/strict"
-import { decideStartWorkContinuation } from "./continuation"
+import { decideStartWorkContinuation, orchestratorModeResetContract, routeOutBoundaryContract } from "./continuation"
 
 test("decideStartWorkContinuation returns continue for a runnable task", () => {
   const continuation = decideStartWorkContinuation({
@@ -38,4 +38,14 @@ test("decideStartWorkContinuation preserves ask-user note from artifact resoluti
 
   assert.equal(continuation.kind, "ask-user")
   assert.match(continuation.note ?? "", /a\.md.*b\.md/)
+})
+
+test("route-out boundary contract requires route-out to replace execution continuation", () => {
+  assert.ok(routeOutBoundaryContract.includes("first valid /archive or /handoff route-out"))
+  assert.ok(routeOutBoundaryContract.includes("/handoff is also terminal"))
+})
+
+test("orchestrator mode reset contract forbids conductor posture leakage", () => {
+  assert.ok(orchestratorModeResetContract.includes("hard mode reset"))
+  assert.ok(orchestratorModeResetContract.includes("no conductor planning posture"))
 })

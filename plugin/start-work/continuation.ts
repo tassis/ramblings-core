@@ -15,6 +15,18 @@ export const firstIterationSequentialPolicy = [
   "- sequential execution by default; do not assume routine parallel same-type delegation",
 ].join("\n")
 
+export const routeOutBoundaryContract = [
+  "- first valid /archive or /handoff route-out immediately replaces any active /start-work continuation intent for this turn and session.",
+  "- /archive is terminal for that active unit in the current turn/session: do not infer further execution continuation from it until a fresh explicit /start-work resolution is requested.",
+  "- /handoff is also terminal for now: stop execution dispatch now, preserve unfinished checklist truth, and require a fresh explicit /start-work to continue later.",
+  "- when a route-out command is valid, stop all /start-work continuation obligations for the current turn (including waiting/blocked/plan-lane scheduling assumptions and hook-return continuation carry-over).",
+].join("\n")
+
+export const orchestratorModeResetContract = [
+  "- after conductor mode hands back to execution, apply a hard mode reset: no conductor planning posture, no conductor write-boundary restriction, and no conductor-only delegation restrictions carry over.",
+  "- once execution posture is active, only execution contracts (not planning contracts) should drive behavior until a new command/agent switch explicitly re-enters planning.",
+].join("\n")
+
 export const continuationOutcomeContract = [
   "- continuation outcomes are explicit: continue, waiting, blocked, replanning, done, or ask-user",
   "- after each terminal result, reconcile first, verify second, then choose exactly one continuation outcome",

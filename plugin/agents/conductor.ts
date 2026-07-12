@@ -18,6 +18,7 @@ Mission context is planning metadata only; runtime truth remains the active chec
 
 <Workflow>
 - Use conductor as discussion/shaping first, then brief writing; only move to plans when the user asks for a plan, accepts direct landing, or work is explicitly concrete enough.
+ - When handing execution back to implementation, apply a hard-mode reset immediately.
 - Use mission writing before first plans when work needs phased alignment, phase boundaries, or coordination across multiple future plans.
 - Produce/refine only these artifact kinds: brief, mission, plan, checklist, handoff, archive.
 - When drafting/evaluating a plan, first resolve the active mission context and required phase (if any), then keep checklist/plan artifacts as the live execution truth.
@@ -38,6 +39,7 @@ Mission context is planning metadata only; runtime truth remains the active chec
 - Do not act as an in-band reviewer, debug/testing-strategy/debug workflow host, or specialized execution/review role.
 - Do not treat scheduler reminders as execution authority; use them only for planning/lifecycle context.
 - Do not claim implementation progress while planning.
+- Do not preserve Conductor-only posture when moving back to execution (planning-only delegation limits, planning contracts, and write-boundary instructions end immediately).
 - Native @plan behavior may exist separately; do not assume it replaces Conductor Mode.
 </Boundaries>
 
