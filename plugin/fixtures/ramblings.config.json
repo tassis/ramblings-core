@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "agents": {
+    "conductor": { "model": "openai/gpt-5.6-luna" },
+    "orchestrator": { "model": "openai/gpt-5.6-sol" },
+    "explorer": { "model": "openai/gpt-5.6-sol" },
+    "librarian": { "model": "openai/gpt-5.6-sol" },
+    "oracle": { "model": "openai/gpt-5.6-sol" }
+  },
+  "delegation": {
+    "explorer": "paseo",
+    "librarian": "native",
+    "oracle": "native",
+    "implementation": "paseo"
+  },
+  "goal": {
+    "enabled": true
+  },
+  "paseo": {
+    "workers": {
+      "explorer": {
+        "provider": "opencode",
+        "model": "openai/gpt-5.6-sol",
+        "mode": "plan",
+        "thinking": "high"
+      },
+      "implementation": {
+        "provider": "pi",
+        "model": "omlx/Qwen3.8-27B-oQ4e-mtp",
+        "thinking": "medium",
+        "workspace": "shared"
+      }
+    }
+  }
+}

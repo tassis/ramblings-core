@@ -1,6 +1,6 @@
 # ramblings-core
 
-`ramblings-core` is a focused workflow core for OpenCode.
+`ramblings-core` is a focused workflow core for OpenCode V2 (tested on 2.4.2).
 
 It owns the compact execution spine:
 
@@ -43,7 +43,9 @@ Execution is checklist-driven: runtime work assumes an existing `.ramblings/chec
   - `resume-from-handoff`
   - `archive`
   - `create-integration` (authoring helper for extension-pack drafting)
-- Agent: `@conductor`
+- Primary agents: `@conductor` (discussion/planning) and `@orchestrator` (execution)
+
+Agent models and per-role delegation policy are configured explicitly in `~/.config/opencode/ramblings.config.json` (or `$XDG_CONFIG_HOME/opencode/ramblings.config.json`). All five built-in agents require direct model entries; there is no implicit model or routing fallback. The plugin compiles one immutable policy at startup: agents receive their configured models, deny-by-default permissions, implementation edit/shell boundaries, and route reminders. See the install notes for V2 configuration precedence. Before the lifecycle adapter lands, Paseo-routed native task/direct product-edit paths are denied and the primary is instructed to record a blocker. See [`docs/install.md`](docs/install.md) for the canonical schema.
 - Skills path: `/skills` in this repository
 
 ## What is in scope
@@ -74,3 +76,4 @@ See [`docs/install.md`](docs/install.md) for install examples and plugin wiring.
 - [`docs/skills.md`](docs/skills.md): routing map for core skills.
 - [`docs/architecture.md`](docs/architecture.md): execution boundary and runtime contract.
 - [`docs/removal-notes.md`](docs/removal-notes.md): removed/non-core surface rationale.
+- [`docs/migration-single-agent-first.md`](docs/migration-single-agent-first.md): single-agent-first migration notes.

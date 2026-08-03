@@ -30,8 +30,6 @@ export interface StartWorkChecklistTask {
   unblock_when?: string
   next_action?: string
   last_update?: string
-  tags?: string[]
-  suggested_capability?: string
 }
 
 export interface StartWorkChecklistState {
@@ -40,12 +38,6 @@ export interface StartWorkChecklistState {
   execution_state: StartWorkExecutionState
   tasks: StartWorkChecklistTask[]
   notes?: string[]
-}
-
-export interface StartWorkSkillSuggestion {
-  skill: string
-  source: "tag" | "suggested_capability"
-  signal: string
 }
 
 export interface StartWorkPlanCandidate {
@@ -166,7 +158,6 @@ export interface StartWorkResolveToolMetadata {
   reason: string
   note: string | null
   archiveActions: StartWorkArchiveAction[]
-  skillSuggestion: StartWorkSkillSuggestion | null
 }
 
 export interface StartWorkRecordBlockedToolMetadata {
@@ -179,34 +170,9 @@ export interface StartWorkRecordBlockedToolMetadata {
   nextAction: string
 }
 
-export interface StartWorkRerunContinuationToolMetadata {
-  ok: true
-  checklistPath: string
-  planPath: string
-  continuationKind: StartWorkContinuationKind
-  activeTaskId: string | null
-  reason: string
-  note: string | null
-}
-
 export interface StartWorkToolErrorMetadata {
   ok: false
   code: "CHECKLIST_NOT_FOUND" | "CHECKLIST_PARSE_FAILED" | "CHECKLIST_VALIDATION_FAILED"
   checklistPath?: string
   taskId?: string
-}
-
-export type StartWorkTerminalResultStatus = "recorded" | "already-handled" | "mismatch" | "error"
-
-export interface StartWorkRecordTerminalToolMetadata {
-  /**
-   * `ok` reflects workflow success for the terminal-result helper.
-   * `recorded` and `already-handled` are successful outcomes; `mismatch` and `error` are failures.
-   */
-  ok: boolean
-  status: StartWorkTerminalResultStatus
-  taskId: string
-  checklistPath: string
-  executionState: StartWorkExecutionState
-  message: string
 }

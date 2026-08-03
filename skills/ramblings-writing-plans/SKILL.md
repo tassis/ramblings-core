@@ -30,24 +30,6 @@ Optional execution state:
 
 In Conductor Mode these files are planning artifacts under `.ramblings/` and must not be treated as product edits.
 
-## Tag responsibility in planning
-
-- Plans should stay focused on risk, intent, paths, and verification.
-- Keep tags few, meaningful, and optional.
-- Missing or sparse tags are valid; execution should not depend on them being present.
-
-Task-level routing metadata is authored in checklist tasks, not plan task blocks.
-
-### Preferred starter tag set (for checklist task authoring)
-
-Prefer this shared starter set before inventing new tags.
-
-- **domain:** `coding`, `writing`, `frontend`, `backend`, `database`, `docs`, `workflow`
-- **process:** `planning`, `implementation`, `refactor`, `migration`, `debug`, `qa`, `handoff`, `archive`
-- **risk / posture:** `high-risk`, `verification-heavy`, `bounded`, `multi-step`
-
-If one of these fits, use it instead of inventing a synonym. Add a new tag only when the starter set clearly cannot express the work shape.
-
 ## When to use
 
 - Multi-step work
@@ -59,7 +41,6 @@ If one of these fits, use it instead of inventing a synonym. Add a new tag only 
 ### Routing
 
 - Explicit request first: follow user direction for handoff (e.g., execute, investigate, or delegate).
-- Then checklist task metadata: when task metadata clearly maps to a specialized lane, route there first.
 - When evaluating or drafting a new plan, check for an active related mission first and use it for phase alignment and decision history.
 - Then conservative inference: if work is already sequenced and checklist-ready -> `ramblings-implementing-plans`; if not implementation-ready -> `ramblings-brainstorming`.
 - Otherwise keep using this core planning skill as fallback.
@@ -104,7 +85,6 @@ Do not author mission section structures in this skill; mission format and requi
 - Exact file paths for read/create/modify.
 - Ordered tasks.
 - Verification for each risky step.
-- Route-sensitive metadata (`tags`, `suggested_capability`) belongs in checklist task entries, not plan task blocks.
 - Clear “manual when no automation” fallback.
 - Completion criteria that are observable.
 - Resumption via checklist reference.
@@ -129,7 +109,7 @@ Do not author mission section structures in this skill; mission format and requi
 - Create: `path/to/file`
 - Verify: `path/to/test-or-command`
 
-**Suggested External Review:** [optional, plan-only review hint; not checklist routing metadata]
+**Suggested External Review:** [optional, plan-only review hint]
 
 **Steps:**
 1. [specific action]
@@ -150,7 +130,7 @@ Do not author mission section structures in this skill; mission format and requi
 
 ## Principle rules (short form)
 
-1. `Risk`, `Suggested External Review` are soft hints only; task routing metadata belongs in checklist tasks.
+1. `Risk` and `Suggested External Review` are soft hints only.
 2. Use exact paths and deterministic commands.
 3. Keep tasks small, concrete, and ordered.
 4. State exactly which tests run; if unavailable, state manual checks explicitly.

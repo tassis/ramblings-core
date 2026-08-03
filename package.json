@@ -9,11 +9,16 @@
   "scripts": {
     "validate:start-work": "bun test plugin/start-work/*.test.ts",
     "test:start-work": "bun test plugin/start-work/*.test.ts",
-    "test:plugin-surface": "bun test plugin/**/*.test.ts"
+    "test:plugin-surface": "bun test plugin",
+    "smoke:goal-capability": "bun plugin/runtime-smoke/goal-capability-smoke.ts",
+    "smoke:work-unit-protection": "bun plugin/runtime-smoke/work-unit-protection-smoke.ts",
+    "test": "bun test plugin",
+    "typecheck": "tsc -p tsconfig.start-work.json"
   },
   "dependencies": {
-    "@opencode-ai/plugin": "^1.17.8",
-    "yaml": "2.9.0"
+    "@opencode/plugin": "2.4.2",
+    "yaml": "2.9.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "24.3.0",

@@ -15,9 +15,13 @@ This is the canonical keep/remove/out-of-scope map for this repository.
 - `plugin/commands/archive.ts`
 - `plugin/commands/create-integration.ts`
 
-### Agent
+### Agents
 
-- `plugin/agents/conductor.ts`
+- `plugin/agents/conductor.ts` — discussion and planning primary
+- `plugin/agents/orchestrator.ts` — execution primary
+- `plugin/agents/explorer.ts` — read-only repository and call-flow advisor
+- `plugin/agents/librarian.ts` — read-only primary-source documentation advisor
+- `plugin/agents/oracle.ts` — read-only high-cost decision and review advisor
 
 ### Skills
 
@@ -78,49 +82,6 @@ Core completion policy stays strict:
 - completion must rely on observable evidence
 - code edits alone are not enough to mark work complete
 
-## Remove from this project
+## Removed and out-of-scope surfaces
 
-### Commands
-
-- `plugin/commands/start-feature.ts`
-- `plugin/commands/challenge-me.ts`
-- `plugin/commands/careful.ts`
-- `plugin/commands/ready-check.ts`
-- `plugin/commands/retro.ts`
-- `plugin/commands/investigate.ts`
-- `plugin/commands/grill-me.ts`
-
-### Agent
-
-- `plugin/agents/review.ts`
-
-### Skills
-
-- `skills/ramblings-challenge-me/SKILL.md`
-- `skills/ramblings-product-review/SKILL.md`
-- `skills/ramblings-engineering-review/SKILL.md`
-- `skills/ramblings-qa-review/SKILL.md`
-- `skills/ramblings-devex-review/SKILL.md`
-- `skills/ramblings-requesting-code-review/SKILL.md`
-- `skills/ramblings-receiving-code-review/SKILL.md`
-- `skills/ramblings-ready-check/SKILL.md`
-- `skills/ramblings-retro/SKILL.md`
-- `skills/ramblings-investigation/SKILL.md`
-- `skills/ramblings-systematic-debugging/SKILL.md`
-- `skills/ramblings-testing-strategy/SKILL.md`
-- `skills/ramblings-triage/SKILL.md`
-- `skills/ramblings-prototype/SKILL.md`
-- `skills/ramblings-grill-me/SKILL.md`
-
-No removed items are preserved here as dormant defaults.
-
-## Explicitly out of scope for this refactor
-
-All future specialized workflows are intentionally outside the current `ramblings-core` package:
-
-- review-oriented packs
-- readiness/reporting packs
-- investigation/debug/testing-support packs
-- posture/method packs
-- umbrella goal-oriented and detailed guided flows
-- any runtime package-splitting design beyond removing them from `ramblings-core`
+Historical removed-surface lists and the bounded-core rationale are in [removal notes](removal-notes.md). No removed items are preserved as dormant defaults.

@@ -43,3 +43,5 @@ These surfaces are now considered specialized workflows, not part of `ramblings-
 - `office-hours` → `write-brief` → `write-plan` → `start-work` → `handoff` / `resume-from-handoff` → `archive`
 
 The retained core adds value through compact handoff/resume continuity and archive hygiene while keeping verification policy, evidence requirements, and execution mechanics in scope.
+
+For the single-agent-first model, migration guidance, and slim caveats, see [single-agent-first migration](migration-single-agent-first.md).

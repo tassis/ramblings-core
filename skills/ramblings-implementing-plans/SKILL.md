@@ -1,6 +1,6 @@
 ---
 name: ramblings-implementing-plans
-description: Execute an existing `.ramblings` plan as the workflow orchestrator: sequence tasks, keep verification meaningful, and synchronize checklist state.
+description: Execute an existing `.ramblings` plan as the orchestrator under startup-resolved implementation ownership, keep verification meaningful, and synchronize checklist state.
 ---
 
 # Ramblings Implementing Plans
@@ -31,14 +31,14 @@ It is execution-orchestration guidance, not planning discovery and not a generic
 - Do not silently diverge from the written plan.
 
 ### 4) Orchestrator owns execution state
-- This skill owns task choice, verification gates, and checklist writeback.
-- Delegated lanes are bounded/reviewable; they do not own live state.
+- The orchestrator owns task choice, integration, verification, and checklist writeback.
+- Implementation ownership follows the immutable startup policy: `orchestrator` means direct work, `paseo` requires the configured adapter, and `disabled` forbids implementation.
+- Explorer, librarian, and oracle may provide read-only advisory results only through their startup-resolved routes; the orchestrator retains completion ownership.
 
-### 5) Consume checklist task routing metadata
-- Prefer routing metadata from the active checklist task (`tags`, `suggested_capability`) as execution hints.
-- Treat metadata-driven suggestion as optional: weak or noisy metadata may produce no suggestion.
-- Do not re-author checklist routing metadata during execution; only add minimal, optional hints if none exist and it meaningfully helps routing.
-- Missing routing metadata must never block execution.
+### 5) Startup routing is authoritative
+- Follow the route summary injected by the plugin; do not reread config or choose another provider/backend.
+- Do not substitute direct work or native delegation when a Paseo route is selected.
+- Until the Paseo adapter is available, record a Paseo-routed task as a visible blocker rather than bypassing policy.
 
 ## When to use
 
@@ -51,28 +51,11 @@ Do not use for:
 - unconverged design exploration;
 - unplanned ad hoc coding.
 
-## Execution methods (smallest safe path)
+## Execution method
 
-- **Inline**: tiny/local work where delegation adds little value.
-- **Sequential** *(default)*: dependent tasks already ordered by the plan.
-- **Delegated**: clearly bounded and reviewable tasks.
-- **Limited parallel**: only for independent subtasks with known integration order.
-
-Do not parallelize if tasks edit the same seam, depend on each other, or the workflow is still changing.
-
-## Delegation rubric (explicit once)
-
-Routing for delegation follows a compact rule:
-
-- explicit user instruction first
-- then existing checklist-task `tags`
-- then checklist-task `suggested_capability`
-- then conservative content-shape inference
-- otherwise fallback to this core skill
-
-When delegating, suggest a skill only for a clear, likely fit; skip weak/noisy matches; give one short reason only. Treat suggestions as advisory-only and environment-dependent, and never block execution if no suggestion exists or the lane does not load/follow it.
-The runtime suggestion step itself may return no match.
-When executing a task, start by reading its active checklist-task `tags`/`suggested_capability` metadata as the first execution signal and only supplement sparsely if the plan/task is unclear.
+- Select one runnable task and execute the smallest safe slice through its startup-resolved implementation owner.
+- Implement directly only when the route assigns implementation to `orchestrator`.
+- Use an advisory result only when bounded repository discovery, primary-source documentation, or high-cost review is needed and that advisor route is enabled.
 
 ## Execution flow
 
@@ -88,16 +71,14 @@ When executing a task, start by reading its active checklist-task `tags`/`sugges
 
 - Re-read completion criteria before retrying a task.
 - Confirm whether the step is already done to avoid duplicate work.
-- Record partial progress or blockers in checklist notes.
+- Record partial progress or genuine external blockers in checklist notes.
 
 ## Layering model
 
 1. `/start-work` (or equivalent) resolves the active task.
-2. `ramblings-implementing-plans` orchestrates execution and owns checklist state updates.
-3. Delegated lanes may use an implementation-posture skill for local execution quality.
-4. Orchestrator writes live execution outcome back to checklist.
-
-See the delegation rubric above for all delegation suggestions.
+2. The startup policy assigns implementation to the orchestrator, a configured Paseo worker, or disabled behavior.
+3. Optional advisory results inform, but never own, integration or completion.
+4. The orchestrator verifies the integrated outcome and writes live state back to the checklist.
 
 ## Replan / route out
 

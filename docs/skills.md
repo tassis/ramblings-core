@@ -45,15 +45,17 @@ The following workflow families are intentionally excluded from this package and
 
 Future follow-on packs should connect to `ramblings-core` using one of these shapes:
 
-- **phase replacement**: prefer a specialized skill instead of the generic core phase when the match is clear;
+- **phase replacement**: prefer an extension skill instead of the generic core phase when the match is clear;
 - **phase overlay**: keep the core phase but add stronger domain-specific posture or structure;
-- **delegated posture**: improve delegated-lane behavior during execution without changing lifecycle ownership;
+- **advisory input**: provide bounded read-only findings without changing execution ownership;
 - **route-out workflow**: become an optional next-skill / external workflow when the work clearly leaves core scope.
 
 `ramblings-integration-creator` is explicitly an authoring helper:
 
-- It can draft extension skills and, when needed, a single extension agent and plugin-side conductor integration guidance.
-- plugin-provided agents are optional; if unavailable, routing remains core fallback.
+- It can draft extension skills and, only when distinct permissions or context isolation are needed, a single advisory agent.
+- Advisory agents are optional and non-owning; core remains the fallback.
 - It does not add new runtime lifecycle phases or ownership.
 
 These are follow-on integration types, not changes to core artifact semantics.
+
+See [single-agent-first migration](migration-single-agent-first.md) for upgrade notes.

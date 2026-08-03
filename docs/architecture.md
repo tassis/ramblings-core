@@ -42,9 +42,51 @@ Contains only the core skills registered by this package:
 Contains the OpenCode plugin registration and core command/tool wiring:
 
 - injects only core commands
-- registers the `conductor` planning agent
+- registers `conductor` for discussion/planning and `orchestrator` for execution
+- registers optional read-only, non-owning `explorer`, `librarian`, and `oracle` advisors
 - exposes only the repo-prefixed `start-work` helper tools
 - includes `create-integration` as an optional authoring helper for extension-pack scaffolding
+
+### Agent configuration and resolved policy
+
+The plugin loads one strict, versioned configuration from
+`$RAMBLINGS_CONFIG_PATH` when explicitly set; otherwise it reads
+`$XDG_CONFIG_HOME/opencode/ramblings.config.json`, with
+`~/.config/opencode/ramblings.config.json` as the XDG fallback.
+When that file is missing, the plugin creates its parent directory and a
+native-only default configuration. Existing files are never rewritten during
+startup.
+
+Configuration has three separate concerns:
+
+- `agents` assigns an explicit authoritative model to each of the five built-in OpenCode agents.
+- `delegation` resolves explorer, librarian, oracle, and implementation routes independently.
+- optional `paseo.workers` defines provider/model/runtime details for roles routed to Paseo.
+
+The loader rejects unknown fields, missing built-in agents, missing routes,
+unsupported versions, invalid route values, and Paseo routes without matching
+worker profiles. Valid inactive Paseo profiles may remain configured so users
+can switch routes without rewriting the whole file. No model or backend is
+selected implicitly.
+
+The plugin compiles the resolved policy once at startup and keeps it immutable
+until service restart. Configured models are authoritative for all built-in
+agents. For conductor and orchestrator, advisor routes compile into native
+`task` permissions: only `native` roles are allowed, while `paseo` and
+`disabled` roles are denied. A compact route summary is appended once to each
+primary prompt, including same-name user overrides. Conductor artifact-write
+permissions are enforced by the OpenCode permission map rather than prompt
+prohibitions. Advisor read-only/non-delegating permissions also remain
+authoritative; only unrelated non-permission user fields are preserved.
+
+Agents do not reread configuration or use a model-facing policy lookup tool.
+Normalized Paseo worker profiles stay in the plugin closure for the later
+adapter. During Phase 2, selected Paseo advisor routes deny native `task`, and
+Paseo/disabled implementation routes deny mutation-capable bash and product
+edits while retaining `.ramblings` artifact writeback. The primary prompt
+instructs the agent to record a blocker; there is no Paseo lifecycle attempt or
+adapter-generated runtime error yet. This phase does not create, monitor,
+resume, cancel, or archive Paseo agents.
 
 ## Default lifecycle
 
@@ -69,16 +111,14 @@ This lifecycle is implemented around durable project-root `.ramblings/` artifact
 
 ## Runtime surface and guardrails
 
-- `start-work` is the execution entrypoint and handles continuation using checklist state, startup archive cleanup, and deterministic helper decisions.
-- Commands are convenience entrypoints, not a full runtime scheduler.
-- `conductor` remains a planning surface and is not used as a substitute execution orchestrator; it may draft/normalize an initial checklist before execution starts.
-- The plugin avoids global bootstrap behavior and does not override existing user-defined commands/agents of the same name.
-- `conductor` may use plugin-provided agents when available, but extension packs are optional and core-owned execution paths remain safe fallback.
+- `/start-work` routes to `orchestrator`, the execution-state owner, for checklist-backed work under the startup-resolved implementation route.
+- `conductor` is the discussion/planning primary and may draft or normalize an initial checklist before execution.
+- `explorer`, `librarian`, and `oracle` remain read-only, non-owning advisors; their native availability is fixed by startup policy.
+- Ramblings does not depend on lane state or the Background Job Board.
+- The plugin only creates a missing `ramblings.config.json`; it does not rewrite existing global OpenCode configuration or override same-name user commands. For built-in same-name agents it preserves unrelated safe user fields while enforcing configured models and mandatory role boundaries; primary agents also receive authoritative task/implementation permissions and one current routing reminder.
 - Non-core workflow methods and specialist packs are kept out of this package’s default surface.
 
-When installed, extension packs should prefer specialist routing only when the match is clear; otherwise the generic core phase remains the fallback.
-
-`start-work` emits optional guidance from checklist task `tags` (with optional `suggested_capability`) as a **pack-level advisory signal only**. For coding tasks, the recommended output is `ramblings-coding-flow`, which is then responsible for choosing any internal coding specialist. This is not a runtime selector registry, not automatic dispatch, and does not replace `/start-work` lifecycle ownership.
+Extensions are optional and do not replace `/start-work` ownership.
 
 ### Execution-core contract
 
@@ -114,3 +154,5 @@ Core archive behavior is intentionally compact:
 ## Installation and identity
 
 Package identity is `ramblings-core`. Plugin wiring and exposed runtime are intentionally narrow and core-only, whether installed via git spec or local plugin path.
+
+See [single-agent-first migration](migration-single-agent-first.md) for upgrade notes.

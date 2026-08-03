@@ -20,14 +20,7 @@ Create: `.ramblings/briefs/YYYY-MM-DD-<topic>.md` (unless the user explicitly wa
 1. Confirm discussion has converged and direction is decided.
 2. Keep scope, constraints, assumptions, and open questions explicit.
 3. Record rationale for the chosen direction.
-4. Refine/confirm likely tags from discussion into lightweight hints.
-5. Emit the standard brief structure and stop.
-
-## Tag handoff (brief phase)
-- Add compact optional tag hints only when they improve routing.
-- Keep tags few, useful, and optional.
-- `Suggested Capability` is a companion hint and should not replace tags.
-- Do not fail or route away when tags are absent.
+4. Emit the standard brief structure and stop.
 
 ## Standard brief structure
 
@@ -43,7 +36,6 @@ Create: `.ramblings/briefs/YYYY-MM-DD-<topic>.md` (unless the user explicitly wa
 ## Chosen Direction
 ## Alternatives Considered
 ## Open Questions
-## Candidate Tags (optional)
 ## Next Step
 ```
 
@@ -56,7 +48,6 @@ Create: `.ramblings/briefs/YYYY-MM-DD-<topic>.md` (unless the user explicitly wa
 ## Routing
 
 - Explicit request wins: obey user intent to go to planning/execution phases.
-- Then use `Tags` / `Suggested Capability`: if they point to a specialized-lane domain, try that first.
 - Then infer from shape: if discussion is still exploratory, route back to `ramblings-brainstorming`.
 - If converged and phased/coordination-heavy, route to `ramblings-writing-missions` first; otherwise this remains the brief-writing fallback.
 

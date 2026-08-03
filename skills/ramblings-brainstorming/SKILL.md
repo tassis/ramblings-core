@@ -22,12 +22,10 @@ Use when users say they want to "think this through first", "design this", or "e
 2. Surface scope boundaries and compatibility assumptions.  
 3. Explore 2–3 viable options with fit, tradeoffs, complexity, and long-term risk.  
 4. Recommend one approach and justify it against constraints.  
-5. Propose a few lightweight candidate tags if useful for downstream handoff (optional, non-binding).  
-6. Decide: continue discussion, or route to next artifact.
+5. Decide: continue discussion, or route to next artifact.
 
 ## Routing
 - Explicit request first: follow any user request to move to brief-writing or plan-writing.
-- Metadata second: if `Tags` / `Suggested Capability` strongly indicates a specialized lane, route there first.
 - Then conservative inference: converged decision -> `ramblings-brief-writing`; clear sequenced scope -> `ramblings-writing-plans`.
 - Otherwise keep using this core phase as fallback (do not depend on any extension pack being present).
 
@@ -42,7 +40,6 @@ Suggested compact note structure:
 - Options considered
 - Recommendation + rationale
 - Open questions
-- Candidate tags (optional)
 - Next step
 ```
 

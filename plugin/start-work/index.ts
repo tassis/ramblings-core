@@ -1,15 +1,12 @@
-import { applyContinuationWriteback, setActiveTask, updateChecklistTask, writeChecklistState } from "./checklist"
+import { hasLegacyDelegationBlocker, setActiveTask, updateChecklistTask } from "./checklist"
 import { decideStartWorkContinuation, type StartWorkContinuationInput } from "./continuation"
 import { getNextRunnableTask, resolveStartWorkArtifacts } from "./artifacts"
 import {
   type StartWorkArtifactResolutionKind,
   type StartWorkChecklistState,
   type StartWorkContinuation,
-  type StartWorkRecordTerminalToolMetadata,
-  type StartWorkSkillSuggestion,
   type StartWorkTaskSelection,
 } from "./types"
-import { inferStartWorkSkillSuggestion } from "./skill-suggestion"
 
 export interface StartWorkLoopState {
   checklistPath: string
@@ -17,7 +14,6 @@ export interface StartWorkLoopState {
   missionPath: string | null
   taskSelection: StartWorkTaskSelection
   continuation: StartWorkContinuation
-  skillSuggestion?: StartWorkSkillSuggestion
   archiveActions?: Array<{
     archivePath: string
     archivedFiles: string[]
@@ -30,9 +26,14 @@ export interface StartWorkLoopContinuationState {
   continuation: StartWorkContinuation
 }
 
+export type StartWorkLoopResolution =
+  | StartWorkLoopState
+  | StartWorkLoopContinuationState
+  | StartWorkContinuation
+
 export async function resolveStartWorkLoop(
   projectRoot: string,
-): Promise<StartWorkLoopState | StartWorkLoopContinuationState | StartWorkContinuation> {
+): Promise<StartWorkLoopResolution> {
   const artifactResolution = await resolveStartWorkArtifacts(projectRoot)
 
   if (artifactResolution.kind !== "resolved") {
@@ -51,13 +52,12 @@ export async function resolveStartWorkLoop(
     }
   }
 
-  const taskSelection = getNextRunnableTask(artifactResolution.checklist)
+  const taskSelection = selectRunnableTask(artifactResolution.checklist)
   const continuation = decideStartWorkContinuation({
     artifactResolution,
     checklist: artifactResolution.checklist,
     taskSelection,
   })
-  const skillSuggestion = getActiveTaskSuggestion(taskSelection)
 
   return {
     checklistPath: artifactResolution.candidate.checklistPath,
@@ -65,107 +65,45 @@ export async function resolveStartWorkLoop(
     checklist: artifactResolution.checklist,
     taskSelection,
     continuation,
-    skillSuggestion,
     archiveActions: artifactResolution.archiveActions,
   }
 }
 
-function getActiveTaskSuggestion(taskSelection: StartWorkTaskSelection): StartWorkSkillSuggestion | undefined {
-  if (taskSelection.kind === "task") {
-    const suggestion = inferStartWorkSkillSuggestion(taskSelection.task)
-
-    if (suggestion) {
-      return suggestion
-    }
-
-    return undefined
+function legacyDelegationSelection(taskSelection: StartWorkTaskSelection): StartWorkTaskSelection {
+  if (taskSelection.kind !== "task" && taskSelection.kind !== "waiting" && taskSelection.kind !== "blocked") {
+    return taskSelection
   }
 
-  if (taskSelection.kind === "waiting" || taskSelection.kind === "blocked") {
-    if (!taskSelection.task) {
-      return undefined
-    }
-
-    const suggestion = inferStartWorkSkillSuggestion(taskSelection.task)
-
-    if (suggestion) {
-      return suggestion
-    }
+  const task = taskSelection.task
+  if (!task || (task.status !== "in_progress" && task.status !== "blocked") || !hasLegacyDelegationBlocker(task)) {
+    return taskSelection
   }
 
-  return undefined
+  return {
+    kind: "ask-user",
+    reason: `Task ${task.id} has legacy delegation-only blocker metadata. Choose: resume, verify-and-complete, or replan.`,
+    taskIds: [task.id],
+  }
 }
 
-export function recordDelegatedLaneTerminalResult(
-  checklist: StartWorkChecklistState,
-  taskId: string,
-  note: string,
-): StartWorkChecklistState {
-  return recordDelegatedLaneTerminalOutcome(checklist, taskId, note).checklist
-}
-
-export function recordDelegatedLaneTerminalOutcome(
-  checklist: StartWorkChecklistState,
-  taskId: string,
-  note: string,
-):
-  | { kind: "recorded"; checklist: StartWorkChecklistState; metadata: StartWorkRecordTerminalToolMetadata; message: string }
-  | { kind: "already-handled"; checklist: StartWorkChecklistState; metadata: StartWorkRecordTerminalToolMetadata; message: string }
-  | { kind: "error"; checklist: StartWorkChecklistState; metadata: StartWorkRecordTerminalToolMetadata; message: string } {
-  const task = checklist.tasks.find((candidate) => candidate.id === taskId)
-  if (!task) {
-    return terminalOutcome(
-      checklist,
-      taskId,
-      "error",
-      `Task ${taskId} was not found in the checklist.`,
-    )
-  }
-
-  if (task.status !== "in_progress" || task.blocked_by == null || task.unblock_when == null) {
-    return terminalOutcome(
-      updateChecklistTask(checklist, taskId, {
-        last_update: note,
-      }),
-      taskId,
-      "already-handled",
-      `No delegated-wait state remains for ${taskId}.`,
-    )
-  }
-
-  const updated = setActiveTask(
-    updateChecklistTask(checklist, taskId, {
-      blocked_by: undefined,
-      unblock_when: undefined,
-      next_action: undefined,
-      last_update: note,
-    }),
-    taskId,
-    "running",
+function selectRunnableTask(checklist: StartWorkChecklistState): StartWorkTaskSelection {
+  const legacyTask = checklist.tasks.find(
+    (task) => task.id === checklist.active_task
+      && (task.status === "in_progress" || task.status === "blocked")
+      && hasLegacyDelegationBlocker(task),
+  ) ?? checklist.tasks.find(
+    (task) => task.status === "blocked" && hasLegacyDelegationBlocker(task),
   )
 
-  return terminalOutcome(updated, taskId, "recorded", `Recorded terminal result for ${taskId}.`)
-}
-
-function terminalOutcome(
-  checklist: StartWorkChecklistState,
-  taskId: string,
-  kind: "recorded" | "already-handled" | "error",
-  message: string,
-):
-  | { kind: "recorded"; checklist: StartWorkChecklistState; metadata: StartWorkRecordTerminalToolMetadata; message: string }
-  | { kind: "already-handled"; checklist: StartWorkChecklistState; metadata: StartWorkRecordTerminalToolMetadata; message: string }
-  | { kind: "error"; checklist: StartWorkChecklistState; metadata: StartWorkRecordTerminalToolMetadata; message: string } {
-  const metadata: StartWorkRecordTerminalToolMetadata = {
-    ok: kind === "recorded" || kind === "already-handled",
-    status: kind,
-    taskId,
-    checklistPath: "",
-    executionState: checklist.execution_state,
-    message,
+  if (legacyTask) {
+    return {
+      kind: "ask-user",
+      reason: `Task ${legacyTask.id} has legacy delegation-only blocker metadata. Choose: resume, verify-and-complete, or replan.`,
+      taskIds: [legacyTask.id],
+    }
   }
 
-  return { kind, checklist, metadata, message }
+  return legacyDelegationSelection(getNextRunnableTask(checklist))
 }
 
 export function recordBlockedTask(
@@ -187,82 +125,8 @@ export function recordBlockedTask(
   return setActiveTask(blockedState, taskId, "blocked")
 }
 
-export function recordReplanningState(
-  checklist: StartWorkChecklistState,
-  taskId: string | null,
-  note: string,
-): StartWorkChecklistState {
-  const updatedChecklist = taskId
-    ? updateChecklistTask(checklist, taskId, {
-        next_action: "route back to planning",
-        last_update: note,
-      })
-    : checklist
-
-  return setActiveTask(updatedChecklist, taskId, "replanning")
-}
-
-export async function writeLoopChecklist(
-  projectRoot: string,
-  loopState: StartWorkLoopState,
-  checklist: StartWorkChecklistState,
-) {
-  await writeChecklistState(projectRoot, loopState.checklistPath, checklist)
-}
-
 export function rerunContinuation(checklist: StartWorkChecklistState): StartWorkContinuation {
-  const taskSelection = getNextRunnableTask(checklist)
+  const taskSelection = selectRunnableTask(checklist)
   const input: StartWorkContinuationInput = { checklist, taskSelection }
   return decideStartWorkContinuation(input)
-}
-
-export function reconcileDelegatedLaneTerminalResult(
-  checklist: StartWorkChecklistState,
-  taskId: string,
-  note: string,
-): StartWorkChecklistState {
-  const task = checklist.tasks.find((candidate) => candidate.id === taskId)
-
-  if (!task) {
-    return checklist
-  }
-
-  if (task.status === "in_progress" && task.blocked_by != null && task.unblock_when != null) {
-    return setActiveTask(
-      updateChecklistTask(checklist, taskId, {
-        blocked_by: undefined,
-        unblock_when: undefined,
-        next_action: undefined,
-        last_update: note,
-      }),
-      taskId,
-      "running",
-    )
-  }
-
-  return setActiveTask(updateChecklistTask(checklist, taskId, { last_update: note }), taskId, checklist.execution_state)
-}
-
-export function reconcileAndRerunContinuation(
-  checklist: StartWorkChecklistState,
-  taskId: string,
-  note: string,
-): { checklist: StartWorkChecklistState; continuation: StartWorkContinuation } {
-  const reconciled = reconcileDelegatedLaneTerminalResult(checklist, taskId, note)
-  const continuation = rerunContinuation(reconciled)
-
-  switch (continuation.kind) {
-    case "waiting":
-    case "done":
-    case "replanning":
-    case "ask-user":
-      return {
-        checklist: applyContinuationWriteback(reconciled, continuation as any),
-        continuation,
-      }
-    case "continue":
-      return { checklist: reconciled, continuation }
-  }
-
-  return { checklist: reconciled, continuation }
 }

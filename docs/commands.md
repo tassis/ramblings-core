@@ -29,7 +29,7 @@ Turn an approved direction into implementation tasks and plan artifacts.
 
 Execute or resume an existing plan from project-root `.ramblings/` artifacts.
 
-`start-work` is the execution entrypoint and prefers checklist-backed execution state.
+`/start-work` routes to `orchestrator`, the execution primary, and prefers checklist-backed direct execution. Normal work is single-agent-first; `explorer`, `librarian`, and `oracle` are optional read-only, non-owning advisors.
 
 ## `handoff`
 
@@ -56,9 +56,8 @@ Draft extension-pack integration artifacts for authors (skills/agents/guidance):
 
 - asks for missing assumptions before drafting,
 - creates a compact `SKILL.md` draft,
-- optionally creates one agent draft,
-- optionally creates plugin-side guidance for optional `conductor` specialist expansion,
-- preserves explicit core fallback when extension match is weak or missing.
+- creates an advisory-agent draft only when distinct permissions or context isolation are needed,
+- prefers skill-only extensions while preserving core ownership.
 
 This command is for authoring only and does not change core lifecycle, artifact ownership, or runtime execution.
 
@@ -69,3 +68,5 @@ Verification discipline (evidence requirements, completion criteria) is a core c
 Specialized workflow methods (review lenses, testing strategy modes, triage, investigation/debug, readiness/reporting packs, and other method-focused workflows) are intentionally outside `ramblings-core` and are not part of this command set.
 
 `create-integration` is optional and does not imply extension packs are required for normal `ramblings-core` use.
+
+See [single-agent-first migration](migration-single-agent-first.md) for upgrade notes.

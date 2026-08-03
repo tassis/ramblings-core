@@ -11,8 +11,9 @@
     "types": ["node"]
   },
   "include": [
-    "plugin/start-work/**/*.ts",
-    "plugin/commands/start-work.ts",
-    "plugin/reminders.ts"
+    "plugin/**/*.ts"
+  ],
+  "exclude": [
+    "plugin/**/*.test.ts"
   ]
 }
