@@ -1,0 +1,36 @@
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+func TestRun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		code int
+		want string
+	}{
+		{"default help", nil, 0, "Usage:"},
+		{"help", []string{"help"}, 0, "Usage:"},
+		{"version", []string{"version"}, 0, version},
+		{"unknown", []string{"unknown"}, 2, "Invalid command"},
+		{"extra arguments", []string{"version", "extra"}, 2, "Invalid command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run(tc.args, &stdout, &stderr); code != tc.code {
+				t.Fatalf("exit code = %d, want %d", code, tc.code)
+			}
+			output := stdout.String()
+			if tc.code != 0 {
+				output = stderr.String()
+			}
+			if !strings.Contains(output, tc.want) {
+				t.Fatalf("output = %q, want %q", output, tc.want)
+			}
+		})
+	}
+}
