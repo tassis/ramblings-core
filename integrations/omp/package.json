@@ -1,0 +1,16 @@
+{
+  "name": "ramblings-omp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "files": ["index.ts", "drafting.ts", "presets.example.json", "README.md"],
+  "scripts": {
+    "typecheck": "tsc --noEmit --target es2023 --module nodenext --moduleResolution nodenext --skipLibCheck index.ts drafting.ts",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@oh-my-pi/omptype": "19.4.3",
+    "@types/node": "22.20.5",
+    "typescript": "5.9.3"
+  }
+}

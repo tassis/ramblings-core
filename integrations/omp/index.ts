@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { draftArgs, draftInput } from "./drafting.js"
 
 type Preset = {
   role: string
@@ -28,10 +29,19 @@ type Extension = {
   appendEntry(type: string, data: unknown): void
   getActiveTools(): string[]
   setActiveTools(names: string[]): Promise<void>
+  zod: typeof import("@oh-my-pi/omptype/zod")
+  registerTool(tool: {
+    name: string
+    label: string
+    description: string
+    parameters: ReturnType<typeof draftInput>
+    approval: "write"
+    execute(callId: string, input: unknown, signal: AbortSignal | undefined, onUpdate: unknown, ctx: Context): Promise<{content: {type:"text";text:string}[];details: object}>
+  }): void
 }
 
 function core<T>(args: string[], cwd: string): T {
-  return JSON.parse(execFileSync(process.env.RAMBLINGS_BIN || "ramblings", [...args, "--json"], {
+  return JSON.parse(execFileSync(process.env.RAMBLINGS_BIN || "ramblings", ["--json", ...args], {
     cwd, encoding: "utf8", timeout: 10000,
   }))
 }
@@ -76,6 +86,22 @@ export function instructions(preset: Preset, cwd: string): string {
 export default function ramblings(pi: Extension) {
   const preset = selectedPreset()
   if (!preset) return
+  const draftToolName = "ramblings_draft_work"
+  if (preset.role === "conductor") {
+    const parameters = draftInput(pi.zod)
+    pi.registerTool({
+      name: draftToolName,
+      label: "Ramblings draft work",
+      description: "List, create or read project Work Items, read/write Brief and Plan drafts, or propose a Mission revision. No confirmation or execution progress changes.",
+      parameters,
+      approval: "write",
+      async execute(_callId,input,_signal,_onUpdate,ctx) {
+        if (ctx.agent.kind !== "main") throw new Error("Only the selected Ramblings conductor may use this tool")
+        const result = core(draftArgs(parameters.parse(input),ctx.cwd),ctx.cwd)
+        return {content:[{type:"text",text:JSON.stringify(result)}],details:{}}
+      },
+    })
+  }
   pi.registerCommand("ramblings-work", {
     description: "Bind this session to a Work Item ID, or use none to clear",
     async handler(args, ctx) {
@@ -103,6 +129,9 @@ export default function ramblings(pi: Extension) {
         (!preset.allowedTools || preset.allowedTools.includes(name)) &&
         !preset.denyTools?.includes(name)))
     }
-    return { systemPrompt: [...event.systemPrompt, instructions({ ...preset, workId }, ctx.cwd)] }
+    const draftGuidance = preset.role === "conductor" && pi.getActiveTools().includes(draftToolName)
+      ? ["Use ramblings_draft_work for discussion documents and proposed objectives without shell access."]
+      : []
+    return { systemPrompt: [...event.systemPrompt, instructions({ ...preset, workId }, ctx.cwd), ...draftGuidance] }
   })
 }

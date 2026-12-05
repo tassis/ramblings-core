@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { Model, Plugin } from "@opencode/plugin"
+import { draftArgs, draftInput } from "./drafting.js"
 
 type Preset = {
   role: string
@@ -16,7 +17,7 @@ type Preset = {
 }
 
 function core<T>(args: string[], cwd: string): T {
-  return JSON.parse(execFileSync(process.env.RAMBLINGS_BIN || "ramblings", [...args, "--json"], {
+  return JSON.parse(execFileSync(process.env.RAMBLINGS_BIN || "ramblings", ["--json", ...args], {
     cwd, encoding: "utf8", timeout: 10000,
   }))
 }
@@ -65,8 +66,13 @@ export default Plugin.define({
     if (process.env.RAMBLINGS_OWNER && process.env.RAMBLINGS_OWNER !== "opencode") return
     const configured = presets()
     if (configured.size === 0) return
+    const draftToolName = "ramblings_draft_work"
     await ctx.permission.hook("evaluate", event => {
       const preset = configured.get(String(event.agent))
+      if (event.action === draftToolName && preset?.role !== "conductor") {
+        event.effect = "deny"
+        return
+      }
       if (!preset) return
       if (preset.denyActions?.includes(event.action) ||
           (preset.allowedActions && !preset.allowedActions.includes(event.action))) {
@@ -74,6 +80,24 @@ export default Plugin.define({
         event.message = "Denied by the selected Ramblings role"
       }
     })
+    if ([...configured.values()].some(preset => preset.role === "conductor")) {
+      await ctx.tool.transform(editor => {
+        editor.add({
+          name: draftToolName,
+          description: "List, create or read project Work Items, read/write Brief and Plan drafts, or propose a Mission revision. No confirmation or execution progress changes.",
+          options: { codemode: false },
+          input: draftInput,
+          async execute(input, context) {
+            if (configured.get(String(context.agent))?.role !== "conductor") {
+              throw new Error("Select a Ramblings conductor role first")
+            }
+            const session = await ctx.session.get({sessionID: context.sessionID})
+            const result = core(draftArgs(draftInput.parse(input), session.location.directory), session.location.directory)
+            return {content: JSON.stringify(result)}
+          },
+        })
+      })
+    }
     await ctx.agent.transform(editor => {
       for (const [id, preset] of configured) {
         editor.update(id, agent => {
@@ -85,11 +109,15 @@ export default Plugin.define({
     })
     await ctx.session.hook("context", async event => {
       const preset = configured.get(String(event.agent))
+      if (preset?.role !== "conductor") delete event.tools[draftToolName]
       if (!preset) return
       const session = await ctx.session.get({ sessionID: event.sessionID })
       const selected = session.metadata?.["ramblings.workId"]
       const workId = typeof selected === "string" ? selected : selected === null ? undefined : preset.workId
       event.system.push({ type: "text", text: await instructions({ ...preset, workId }, session.location.directory) })
+      if (preset.role === "conductor" && event.tools[draftToolName]) {
+        event.system.push({type:"text",text:"Use ramblings_draft_work for discussion documents and proposed objectives without shell access."})
+      }
     })
     await ctx.command.transform(editor => {
       editor.add({

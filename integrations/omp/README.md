@@ -19,6 +19,9 @@ flag and preset, the extension registers no prompt hook.
 For reusable presets, copy `presets.example.json` to
 `~/.config/ramblings/presets/omp/config.json` (or `XDG_CONFIG_HOME`), then use
 `RAMBLINGS_PRESET=conductor`. `RAMBLINGS_OMP_CONFIG` selects a separate file.
+For a trusted project-specific configuration, explicitly point that variable
+at the project's `.ramblings/presets/omp/config.json` when launching OMP.
+The extension never discovers repository preset files automatically.
 Native subagent sessions do not receive this extension's primary role context.
 
 Set the model with the native launch configuration. Optional `allowedTools`
@@ -38,5 +41,9 @@ Item reference is recovered from the session even after compaction. Set `trusted
 the canonical root from `ramblings project resolve --json` in the selected
 preset to include that project's trusted assets.
 Role changes currently use an explicit new launch configuration.
-If the tool allowlist excludes shell access, CLI mutations must be performed
-through another permitted native tool or by the user outside that role.
+Conductor can use `ramblings_draft_work` without shell access. It lists,
+creates and reads local project Work Items, reads/writes Brief and Plan
+documents and proposes Mission revisions. It cannot confirm a mission,
+change execution tasks or mark work complete. Include it in `allowedTools`
+if an allowlist is configured (as in the example). Native write approval
+still applies, and subagent contexts cannot execute the tool.

@@ -9,6 +9,9 @@ Copy `presets.example.json` to
 `~/.config/ramblings/presets/opencode/config.json` (respecting `XDG_CONFIG_HOME`)
 and set explicit native model IDs. An empty or missing configuration registers
 no roles. `RAMBLINGS_OPENCODE_CONFIG` can select a separate configuration file.
+For a trusted project-specific configuration, explicitly point that variable
+at the project's `.ramblings/presets/opencode/config.json` before starting
+OpenCode. Repository preset files are never loaded automatically.
 An explicitly different `RAMBLINGS_OWNER` disables this integration at load.
 
 Select `ramblings-conductor` or `ramblings-orchestrator` in the native agent
@@ -33,7 +36,9 @@ trusted project assets with `trustedProject` set to its canonical root from
 The metadata reference survives resume and compaction; the role context is
 resolved again on the next request.
 
-A role that denies shell execution cannot invoke Core's CLI independently.
-Use a permitted native tool or perform CLI operations outside that role;
-the integration does not grant blanket shell access to make work tracking
-available.
+Conductor can use `ramblings_draft_work` without shell access. It lists,
+creates and reads local project Work Items, reads/writes Brief and Plan
+documents and proposes Mission revisions. It cannot confirm a mission,
+change execution tasks or mark work complete. Include the tool name in
+the role's `allowedActions` if an allowlist is configured (as in the example).
+Other roles cannot execute this tool. Normal native permissions still apply.

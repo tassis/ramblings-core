@@ -3,7 +3,7 @@
     "role": "conductor",
     "model": "provider/model",
     "skills": ["brainstorming", "brief-writing", "planning", "objective-alignment"],
-    "allowedActions": ["read", "glob", "grep", "list", "question", "skill"]
+    "allowedActions": ["read", "glob", "grep", "list", "question", "skill", "ramblings_draft_work"]
   },
   "orchestrator": {
     "role": "orchestrator",
