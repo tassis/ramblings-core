@@ -3,6 +3,12 @@
 Requires Paseo daemon and client 0.19.1 or later, with plugins enabled, and
 the standalone `ramblings` binary on the daemon's PATH (or `RAMBLINGS_BIN`).
 Use the normal local Paseo plugin installation mechanism for this directory.
+For Git installation, the manifest installs the locked Dagre runtime
+dependency using npm on the daemon host:
+
+```sh
+paseo plugin install git:tassis/ramblings-core:integrations/paseo --ref rewrite/go-core
+```
 
 ## Usage
 

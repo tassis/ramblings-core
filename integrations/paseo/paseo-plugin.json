@@ -1,6 +1,7 @@
 {
   "id": "ramblings-paseo",
   "media": [],
+  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]],
   "requirements": {
     "paseo": ">=0.19.1"
   },
