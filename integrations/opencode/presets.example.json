@@ -1,0 +1,13 @@
+{
+  "conductor": {
+    "role": "conductor",
+    "model": "provider/model",
+    "skills": ["brainstorming", "brief-writing", "planning", "objective-alignment"],
+    "allowedActions": ["read", "glob", "grep", "list", "question", "skill"]
+  },
+  "orchestrator": {
+    "role": "orchestrator",
+    "model": "provider/model",
+    "skills": ["planning", "implementation", "verification", "objective-alignment"]
+  }
+}

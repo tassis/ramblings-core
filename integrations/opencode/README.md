@@ -1,0 +1,39 @@
+# OpenCode integration
+
+Requires OpenCode V2 and the standalone `ramblings` executable on the server
+host (`RAMBLINGS_BIN` may specify an absolute executable path).
+
+Install this local package using OpenCode's normal plugin configuration
+(`plugins: ["file:///absolute/path/to/integrations/opencode"]`).
+Copy `presets.example.json` to
+`~/.config/ramblings/presets/opencode/config.json` (respecting `XDG_CONFIG_HOME`)
+and set explicit native model IDs. An empty or missing configuration registers
+no roles. `RAMBLINGS_OPENCODE_CONFIG` can select a separate configuration file.
+An explicitly different `RAMBLINGS_OWNER` disables this integration at load.
+
+Select `ramblings-conductor` or `ramblings-orchestrator` in the native agent
+picker. A preset can optionally specify a default `workId`. Use
+`/ramblings-work <id>` to bind the current session independently, or
+`/ramblings-work none` to clear it. The command validates the item against
+the session's project and stores the reference in native session metadata.
+The context hook resolves the role, skill bundle paths and current work
+reference through Core on each request. Other agents are unaffected.
+
+Optional `allowedActions` and `denyActions` arrays narrow native OpenCode
+permission decisions for that role, without granting permissions. An omitted
+allowlist leaves existing permissions intact. For discussion-only use, an
+explicit read-only allowlist is preferable to a denylist of individual write
+tools. Configure further permissions through OpenCode's native configuration.
+Optional `collaborators` entries (`name`, `responsibility`) describe existing
+native collaborators; they neither register nor launch agents. Skill references
+are exposed only in the selected role's prompt;
+they are not added to the global native skill catalog. A preset can opt into
+trusted project assets with `trustedProject` set to its canonical root from
+`ramblings project resolve --json`; other project roots do not inherit trust.
+The metadata reference survives resume and compaction; the role context is
+resolved again on the next request.
+
+A role that denies shell execution cannot invoke Core's CLI independently.
+Use a permitted native tool or perform CLI operations outside that role;
+the integration does not grant blanket shell access to make work tracking
+available.

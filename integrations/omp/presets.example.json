@@ -1,0 +1,11 @@
+{
+  "conductor": {
+    "role": "conductor",
+    "skills": ["brainstorming", "brief-writing", "planning", "objective-alignment"],
+    "allowedTools": ["read", "grep"]
+  },
+  "orchestrator": {
+    "role": "orchestrator",
+    "skills": ["planning", "implementation", "verification", "objective-alignment"]
+  }
+}
