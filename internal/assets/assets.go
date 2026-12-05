@@ -136,6 +136,10 @@ func scan(l layer, kind string) ([]Asset, error) {
 			}
 			a.files[name], a.Content = data, string(data)
 			a.modes[name] = 0600
+			a.Description, err = assetDescription(kind, id, a.Content)
+			if err != nil {
+				return nil, err
+			}
 		} else {
 			a.Entry = "SKILL.md"
 			root := path.Join(dir, name)
@@ -169,7 +173,7 @@ func scan(l layer, kind string) ([]Asset, error) {
 				return nil, fmt.Errorf("skill %q has no SKILL.md", id)
 			}
 			a.Content = string(data)
-			a.Description, err = skillDescription(id, a.Content)
+			a.Description, err = assetDescription(kind, id, a.Content)
 			if err != nil {
 				return nil, err
 			}
@@ -179,10 +183,14 @@ func scan(l layer, kind string) ([]Asset, error) {
 	return result, nil
 }
 
-func skillDescription(id, content string) (string, error) {
+func assetDescription(kind, id, content string) (string, error) {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	if len(lines) == 0 || lines[0] != "---" {
-		return "", fmt.Errorf("skill %q requires YAML frontmatter", id)
+		// Existing custom roles can still be plain Markdown.
+		if kind == "role" {
+			return "", nil
+		}
+		return "", fmt.Errorf("%s %q requires YAML frontmatter", kind, id)
 	}
 	for i := 1; i < len(lines); i++ {
 		if lines[i] != "---" {
@@ -193,14 +201,14 @@ func skillDescription(id, content string) (string, error) {
 			Description string `yaml:"description"`
 		}
 		if err := yaml.Unmarshal([]byte(strings.Join(lines[1:i], "\n")), &meta); err != nil {
-			return "", fmt.Errorf("skill %q: %w", id, err)
+			return "", fmt.Errorf("%s %q: %w", kind, id, err)
 		}
 		if meta.Name != id || strings.TrimSpace(meta.Description) == "" {
-			return "", fmt.Errorf("skill %q requires matching name and nonempty description", id)
+			return "", fmt.Errorf("%s %q requires matching name and nonempty description", kind, id)
 		}
 		return meta.Description, nil
 	}
-	return "", fmt.Errorf("skill %q has unterminated frontmatter", id)
+	return "", fmt.Errorf("%s %q has unterminated frontmatter", kind, id)
 }
 
 // Materialize returns a content-addressed, complete bundle directory.

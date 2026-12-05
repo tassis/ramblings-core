@@ -81,3 +81,28 @@ func TestInvalidAssets(t *testing.T) {
 		t.Fatalf("expected name mismatch, got %v", err)
 	}
 }
+
+func TestRoleMetadata(t *testing.T) {
+	r := Resolver{Config: t.TempDir(), Cache: t.TempDir()}
+	roles, err := r.List("role")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roles) != 7 {
+		t.Fatalf("got %d built-in roles", len(roles))
+	}
+	for _, role := range roles {
+		if role.Description == "" || !strings.HasPrefix(role.Content, "---\nname: "+role.ID+"\n") {
+			t.Errorf("missing role metadata: %s", role.ID)
+		}
+	}
+	put(t, r.Config, "roles/conductor.md", "---\nname: conductor\ndescription: Custom discussion role\n---\n# Custom")
+	role, err := r.Get("role", "conductor")
+	if err != nil || role.Description != "Custom discussion role" || role.Source != "user" {
+		t.Fatalf("role = %+v, err = %v", role, err)
+	}
+	put(t, r.Config, "roles/conductor.md", "---\nname: wrong\ndescription: Custom discussion role\n---\n# Custom")
+	if _, err := r.Get("role", "conductor"); err == nil || !strings.Contains(err.Error(), "matching name") {
+		t.Fatalf("expected role name mismatch, got %v", err)
+	}
+}
