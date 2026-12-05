@@ -1,0 +1,277 @@
+# Paseo integration
+
+Requires Paseo daemon and client 0.19.1 or later, with plugins enabled, and
+the standalone `ramblings` binary on the daemon's PATH (or `RAMBLINGS_BIN`).
+Use the normal local Paseo plugin installation mechanism for this directory.
+
+## Usage
+
+- Open **Ramblings** from the workspace Command Center or Explorer.
+- The Team dashboard shows deployed native agent relationships, actual status,
+  model, and mode. Conductor is the user's primary discussion Session and is
+  excluded from the team member tree. Graph uses Dagre for placement and
+  React Native cards with solid native delegation edges. Click the live
+  Orchestrator card to open its native session; other roles are status cards.
+  Drag the canvas to pan, scroll to zoom on web, or use its bottom-right
+  zoom controls and Fit to reset the view. The Work button opens a floating drawer without resizing
+  the canvas.
+  Mission handoff creates a separate native Implementation workspace backed
+  by the same checkout, with the Orchestrator as a child of the Conductor.
+  **Open implementation** switches to that workspace; **Back to Conductor**
+  returns to the discussion workspace. Existing same-workspace handoffs
+  retain their pane-based navigation.
+- Open **Deploy team** or **Deploy new team** to configure the next team in a
+  separate dialog. **Load preset** provides Project, User and Built-in sources;
+  **Import / export** exchanges portable JSON. Add roles with **+ Role** and
+  select a provider/model using Paseo's live catalog. The editor summarizes
+  Read, Edit, Execute and Delegate
+  separately. Built-in roles have fixed OpenCode-oriented access policies;
+  only custom role assets expose the policy picker. New or edited built-in
+  entries must use their role's policy when saved:
+  managed orchestration for Orchestrator, edit/command approval for
+  Implementer, and known-tool read-only for advisory and reviewer roles.
+  Existing unchanged entries are preserved. When a built-in role is added
+  or edited, Save applies its fixed access automatically, prepares the
+  corresponding Paseo provider profile, and retains the selected model.
+  The model picker lists supported harnesses only; native permission mode
+  and provider setup are not separate choices for built-in roles.
+  Primary roles can opt into managed orchestration. See [Role permissions](#role-permissions).
+  Built-in Ramblings skills are fixed by role; custom roles can select skills.
+  Native harness and user-installed skills remain available.
+  Deploy saves changed configuration to the selected Project or User scope
+  and creates sessions without requiring a separate save step. **Save preset**
+  can update the active configuration or create a reusable named snapshot without
+  overwriting an existing name. User copies live in `presets/paseo/teams/`;
+  project copies live in `presets/paseo/teams/projects/<project-id>/`.
+  Active user and project configurations retain their existing storage paths
+  (`presets/paseo/config.json` and `presets/paseo/projects/`).
+  Saving the active configuration from an idle Conductor refreshes its native
+  session instructions and available collaborators.
+  In a new composer, select that team explicitly before selecting a role.
+  Agent creation validates the team against the actual project. Repository
+  files do not automatically activate role or permission settings.
+- Select Conductor in a **new** agent composer to keep the user's chosen
+  model. Selecting Conductor with OpenCode automatically prepares/selects
+  the managed Primary provider and Plan mode; ordinary OpenCode creation
+  with Conductor metadata is rejected. Other supported native providers
+  retain their provider-specific behavior. Conductor uses its own discussion skills;
+  legacy Conductor entries in saved teams are retained but no longer select
+  its provider, model or skills. Selecting an execution/collaborator role
+  sets the configured provider and model before role metadata is saved. The creation hook
+  rejects a mismatch rather than silently changing the selected model.
+- The role and working methods are appended at session open, without changing
+  the visible user prompt. The instruction preview shows the same generated
+  content. Ordinary agents without an explicit role remain unaffected.
+- The Work Items panel reads current Mission acceptance and Checklist state
+  through the Go CLI. In **Ramblings Work** on an agent, select an item and bind
+  it to that agent; clear the binding when needed. The reference is stored in
+  native Paseo metadata, not Core state.
+
+## Role permissions
+
+`permissionPolicy` is a per-role preset field:
+
+- `native`: explicitly use the provider's own permissions; Ramblings does
+  not enforce independent isolation.
+- `managed-orchestration`: primary role only. A dedicated Paseo provider
+  disables the enumerated native agent, workspace, terminal, scheduling
+  and permission-response mutations while retaining Ramblings tools.
+  Conductor or Orchestrator can create configured children and use
+  `ramblings_followup_collaborator` only for their own idle collaborators
+  in the same workspace. Conductor remains limited to advisory roles.
+  This is a provider catalog restriction, not an OS boundary. It does
+  not restrict arbitrary tools exposed by the harness or other plugins.
+  A new managed OpenCode Conductor is forced to Plan mode with native
+  edit and shell denied. Previously created managed Conductors that lack
+  these options must use a new session; their history is preserved.
+- `approval-gated`: OMP worker profile with Paseo tools disabled and native
+  Always Ask mode. Write and exec operations require the provider's approval
+  flow. It is not read-only and does not restrict every extension.
+- `known-tool-read-only`: OpenCode worker profile with Paseo tools disabled,
+  native Plan mode, auto-accept off, explicit denials for known editing,
+  shell, delegation and external-directory tools. Native search and
+  web retrieval remain available for reference work. The tested SDK
+  does not accept a wildcard default-deny rule, so this policy does not
+  cover unknown extension tools and must not be treated as full isolation.
+- `known-tool-workspace-write`: OpenCode worker profile with Build mode,
+  native edit allowed and shell commands requiring approval. Tasks,
+  external-directory access and Paseo orchestration are restricted. Shell
+  approval is not an OS restriction on where a command can write.
+- `restricted-read-only` and `restricted-workspace-write`: use supported
+  native provider restrictions with Paseo host tools disabled. No external
+  launcher is required. Currently Codex is supported: the creation hook sets
+  its sandbox, disables approval escalation and web search, and for write
+  mode limits writable roots and disables shell network access. Codex
+  read-only is a write restriction, not a guarantee of confidential reads.
+  OpenCode's default-deny wildcard was rejected by the tested Paseo 0.19.1
+  provider schema; OMP and Pi do not yet have verified strict mappings. These
+  providers fail this restricted-policy prerequisite check.
+  OpenCode 2.x Code Mode and Automation are not exposed as deny-able fields
+  by Paseo 0.19.1's native OpenCode permission schema. Known-tool policies
+  therefore describe native edit and direct shell permissions, not a
+  blanket prohibition on all forms of execution.
+- `isolated-read-only`: require a trusted sandbox that prevents product
+  writes.
+- `isolated-workspace-write`: require a trusted sandbox that permits writes
+  only in the assigned checkout.
+
+The worker policies currently support collaborators, not Conductor or
+Orchestrator, which require selected Paseo orchestration tools. Primary
+roles are not yet isolated by Ramblings. A restricted collaborator must use a
+dedicated Paseo provider profile extending a supported built-in provider,
+with its Paseo tool catalog explicitly disabled. The role editor offers
+Dedicated provider profiles are prepared automatically for built-in
+roles when saving. Custom role editors retain manual provider preparation.
+The model remains the user's choice. For an isolated policy, a host
+administrator can configure the following entry in `agents.providers` in
+the Paseo configuration:
+
+```json
+{
+  "opencode-worker": {
+    "extends": "opencode",
+    "label": "OpenCode Worker",
+    "paseoTools": { "enabled": false }
+  }
+}
+```
+
+For optional host isolation, the operator must configure `RAMBLINGS_SANDBOX_LAUNCHER` in the plugin
+host environment with the absolute path of a trusted executable. Ramblings
+ passes `--profile <permissionPolicy> --provider <provider> --workspace <cwd> --agent <agentId> --` followed by the
+native provider command and arguments through Paseo's launch-wrap API.
+The launcher must enforce the selected filesystem policy, process and
+network isolation, prevent access to privileged host services and credentials,
+and preserve only the provider resources needed to run. It must fail rather
+than launch an unconfined process if isolation cannot be established.
+No sandbox backend is bundled or verified by this integration yet.
+
+Deploy checks the complete team before creating the implementation workspace;
+direct role creation and on-demand collaboration check the policy as well.
+The open hook rechecks and applies the wrap on every launch, including history
+opens. Missing prerequisites reject the operation. Editor readiness reports
+configuration checks, not proof of isolation. Do not disable the integration
+while relying on its launch-wrap policy. Native mode alone, a tool catalog
+restriction alone, and Skills/instructions are not a sandbox.
+
+## Mission execution
+
+For a Conductor-first workflow, open the Conductor's **Ramblings Work** panel,
+bind the Work Item discussed in chat, review and confirm the proposal, and
+choose **Start Mission with Orchestrator**. This user action creates a native
+Orchestrator child with the configured team role, model, skills and the same
+Work Item, or reuses the idle Orchestrator created by **Deploy**, and starts
+its Mission. Deploy is optional and creates the team in an independent
+Implementation workspace without sending prompts. **Deploy new team**
+creates a fresh workspace after the old Mission is paused (or settled) and
+its team is quiescent. All new roles are created without prompts before
+the old Orchestrator is retired and the Conductor link is updated. Failed
+role creation leaves the previous link intact; a retry reuses staged
+native creation IDs. The old Orchestrator is retired from Ramblings execution and the
+Core Work Item remains intact; the previous workspace and sessions are retained.
+Start explicitly to resume from that evidence.
+Archived links are not reused. The Orchestrator can assign work to an idle deployed
+collaborator; Conductor advisory requests create native children in its own
+discussion workspace as needed. The Conductor panel shows the linked
+execution status and supports pause, cancel, recovery and resume. You can also
+open the child directly in Paseo and discuss or steer its work. A new Mission
+requires explicit confirmation and start; reusing an existing linked child
+uses the ordinary resume control.
+
+Bind an active Work Item with a confirmed Mission to an Orchestrator agent,
+then choose **Start / resume Mission** in its Ramblings Work panel.
+If the Work Item contains a proposal, review its objective, constraints,
+decisions and acceptance criteria in the panel. **Confirm displayed Mission
+proposal** confirms exactly the displayed Core revision. The agent must be
+idle, execution paused, and the native queue empty. A stale confirmation
+fails; refresh the proposal before retrying.
+The plugin requests another turn after a successful turn ends while the
+Mission remains active. The agent reads current state before proceeding.
+Completion is determined by the Core's recorded acceptance and lifecycle
+rules. A pending objective proposal, failed turn, blocked remaining tasks,
+or two consecutive turns without recorded progress pauses continuation.
+The agent can also explicitly report a blocker using `ramblings_pause_mission`.
+
+**Pause after current turn** and **Cancel continuation** stop subsequent
+automatic turns and withdraw the pending plugin continuation if still queued.
+They do not interrupt an already running native turn;
+use Paseo's native stop control for that. A paused run can be started again
+after resolving its reason. Discuss changes in the native composer while paused,
+propose a revised Mission, confirm it in the panel, then explicitly resume.
+An externally confirmed revision also pauses at the next turn boundary.
+Closing a running session records a pause when its close event is delivered.
+Run state is stored in agent metadata, separately from the authoritative Work
+Item. A paused run survives daemon restart and native agent reload. If a
+daemon/plug-in interruption leaves an old run marked running, choose
+**Recover interrupted run** after the native agent stops. Recovery reconciles
+Core completion or pauses the run, withdrawing its specific queued continuation
+if present. Inspect the session, reopen it if required, then explicitly resume.
+An old runtime's turn completion never automatically starts another turn.
+If native queue cleanup fails, the panel exposes **Retry continuation cleanup**;
+starting, confirming or rebinding work is disabled until cleanup succeeds.
+Pause, cancel, recovery and cleanup controls remain available from native
+execution metadata even if Core work records cannot be loaded.
+If another native message or turn is pending at the continuation boundary,
+execution pauses for review rather than assuming another completion event.
+An idle stranded run can also be recovered explicitly.
+An already delivered native message cannot be withdrawn; use Paseo's Stop
+control if immediate interruption is needed. Pending native permissions remain
+under the user's control.
+
+## Configured collaborators
+
+An activated Orchestrator can use `ramblings_create_collaborator` to create a
+native child in the same workspace using the selected user or project Team.
+It selects the configured role, exact provider/model and Skills through the
+normal Paseo creation and open hooks; no separate collaborator registry exists.
+The tool does not select a permission bypass mode, bind the child to the
+Work Item, or create another primary role. Subsequent messaging and lifecycle
+management use native Paseo capabilities. The Orchestrator retains ownership
+of Mission and acceptance evidence.
+An activated Conductor can use the same tool for bounded advisory assignments
+to Explorer, Librarian or Oracle. Implementation roles are rejected for
+Conductor by this tool. OpenCode Plan mode was verified to allow this
+plugin-provided advisory tool; native permission settings remain authoritative.
+If a collaborator's configuration changes after the parent opened, reopen
+the parent to refresh its advertised team before creating that role.
+Mission start checks the saved role's provider/model against the native agent
+snapshot, and automatic continuation repeats that check. Existing sessions
+without saved configuration resolve their selected team explicitly. Child
+creation also checks the expected role configuration, including skills.
+The session-open API does not expose the model for continuous enforcement.
+
+## Limits
+
+The editor has one active user team, optional project-specific copies and
+a library of named portable presets. The composer SDK does not expose
+the draft's working directory, so the project team choice is explicit.
+Work state is local to the execution host.
+Role instructions are guidance; native Paseo/harness permissions remain
+authoritative. ACP/custom providers that cannot apply appended system
+instructions are outside the supported set. OpenCode and the direct OMP
+provider were exercised against real agents; other provider delivery paths require
+individual verification. Role/model edits apply to new sessions; sessions
+created with the current plugin retain their selected role configuration in metadata.
+Older sessions without that metadata resolve the current team configuration.
+Reopen an agent to refresh
+instructions after changing its configuration or binding if needed.
+
+Conductor sessions receive `ramblings_draft_work`, a dedicated tool for
+listing, creating and reading project Work Items, reading/writing Brief and
+Plan documents, proposing a Mission, and adding/editing/removing pending
+checklist tasks agreed with the user. It does not require shell access,
+confirm a Mission, or alter working/completed tasks or acceptance evidence.
+Other roles do not receive it.
+Native permissions still control product-file access.
+
+The plugin reads Core role and skill assets, user team configuration and
+project work records. Role/context instructions are sent to the selected agent
+provider via Paseo. No separate agent registry or work database exists.
+
+## Development
+
+```sh
+npm ci
+npm run typecheck
+npm test
+```

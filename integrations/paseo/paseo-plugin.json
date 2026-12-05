@@ -1,0 +1,8 @@
+{
+  "id": "ramblings-paseo",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.1"
+  },
+  "name": "Ramblings"
+}

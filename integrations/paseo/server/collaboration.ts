@@ -1,0 +1,115 @@
+import { defineAgentTool } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { deployedRolesKey, retiredExecutionKey, projectTeamKey, roleKey, roleConfigKey, nodeSchema, type RoleNode } from "../shared/contract";
+import { readProjectTeam, readTeam, roleNode } from "./core";
+import { checkPrimaryPolicy, checkWorkerPolicy, matchesNativeWorkerOptions } from "./permissions";
+
+export function createCollaborationTool(advertisedTeam: RoleNode[]) {
+  return defineAgentTool({
+    name: "ramblings_create_collaborator",
+    description: "Create a native Paseo child for a configured collaborator role, using its selected provider, model and skills. Give it a bounded engineering assignment. Use native Paseo tools for subsequent communication.",
+    input: z.object({
+      role: z.string().min(1),
+      title: z.string().trim().min(1).max(60),
+      assignment: z.string().trim().min(1),
+    }),
+    async execute({ role, title, assignment }, { agent, paseo }) {
+      try {
+        const parent = paseo.agents.ref(agent.id);
+        const current = (await parent.refresh())?.agent;
+        const parentRole = current?.metadata?.[roleKey];
+        if (!current || current.archivedAt || (parentRole !== "orchestrator" && parentRole !== "conductor"))
+          throw new Error("Select a Ramblings Conductor or Orchestrator role first");
+        if (current.metadata?.[retiredExecutionKey]) throw new Error("This execution was replaced; use the current Orchestrator");
+        const primary = nodeSchema.safeParse(current.metadata?.[roleConfigKey]).data;
+        if (primary) await checkPrimaryPolicy(primary, current.cwd, paseo);
+        if (role === "orchestrator" || role === "conductor")
+          throw new Error("Select a collaborator role rather than a primary role");
+        if (parentRole === "conductor" && !["explorer", "librarian", "oracle"].includes(role))
+          throw new Error("Conductor may only consult Explorer, Librarian or Oracle");
+        const projectTeam = current.metadata?.[projectTeamKey];
+        const selected = projectTeam ? readProjectTeam(current.cwd) : undefined;
+        if (selected && (selected.id !== projectTeam || !selected.overridden))
+          throw new Error("The selected project team is unavailable");
+        const node = roleNode(role, selected?.nodes ?? readTeam());
+        const expectedOptions = await checkWorkerPolicy(node, current.cwd, paseo);
+        if (JSON.stringify(node) !== JSON.stringify(advertisedTeam.find(member => member.role === role)))
+          throw new Error("Collaborator configuration changed; reopen the parent session to refresh its team");
+        const deployed = z.record(z.string(), z.string()).safeParse(current.metadata?.[deployedRolesKey]).data;
+        if (parentRole === "orchestrator" && deployed?.[role]) {
+          const handle = paseo.agents.ref(deployed[role]);
+          const candidate = (await handle.refresh())?.agent;
+          if (candidate && !candidate.archivedAt && candidate.status === "idle" && !candidate.pendingPermissions.length &&
+              candidate.workspaceId === current.workspaceId &&
+              matchesNativeWorkerOptions(expectedOptions, candidate.options) &&
+              (!node.modeId || candidate.currentModeId === node.modeId) &&
+              JSON.stringify(candidate.metadata?.[roleConfigKey]) === JSON.stringify(node)) {
+            const queue = await handle.queue.list();
+            if (!queue.held && !queue.items.length) {
+              await handle.send(assignment, { activeTurnBehavior: "queue" });
+              return { text: `Native collaborator ${handle.id} assigned as ${node.role}.`, structuredContent: { agentId: handle.id, role: node.role } };
+            }
+          }
+        }
+        const child = await paseo.agents.create({
+          parent,
+          cwd: current.cwd,
+          title,
+          config: { provider: `${node.provider}/${node.model}`, ...(node.modeId ? { modeId: node.modeId } : {}) },
+          metadata: {
+            [roleKey]: node.role,
+            [roleConfigKey]: node,
+            ...(selected ? { [projectTeamKey]: selected.id } : {}),
+          },
+          prompt: assignment,
+        });
+        return { text: `Native collaborator ${child.id} created for ${node.role}.`, structuredContent: { agentId: child.id, role: node.role } };
+      } catch (error) {
+        return { isError: true, text: String(error) };
+      }
+    },
+});
+}
+
+export function createCollaboratorFollowupTool(advertisedTeam: RoleNode[]) {
+  return defineAgentTool({
+    name: "ramblings_followup_collaborator",
+    description: "Give a bounded follow-up to one of your idle, configured Ramblings collaborator sessions.",
+    input: z.object({ agentId: z.string().min(1), assignment: z.string().trim().min(1) }),
+    async execute({ agentId, assignment }, { agent, paseo }) {
+      try {
+        const parent = (await paseo.agents.ref(agent.id).refresh())?.agent;
+        const handle = paseo.agents.ref(agentId);
+        const child = (await handle.refresh())?.agent;
+        const parentRole = parent?.metadata?.[roleKey];
+        const role = child?.metadata?.[roleKey];
+        if (!parent || parent.archivedAt || parent.metadata?.[retiredExecutionKey] ||
+          (parentRole !== "conductor" && parentRole !== "orchestrator") ||
+          !child || child.archivedAt || child.labels?.["paseo.parent-agent-id"] !== parent.id ||
+          child.workspaceId !== parent.workspaceId || child.cwd !== parent.cwd ||
+          typeof role !== "string" || role === "conductor" || role === "orchestrator")
+          throw new Error("Select one of your own configured collaborators");
+        if (parentRole === "conductor" && !["explorer", "librarian", "oracle"].includes(role))
+          throw new Error("Conductor may only consult advisory roles");
+        const primary = nodeSchema.safeParse(parent.metadata?.[roleConfigKey]).data;
+        if (primary) await checkPrimaryPolicy(primary, parent.cwd, paseo);
+        const selected = parent.metadata?.[projectTeamKey];
+        const team = selected ? readProjectTeam(parent.cwd) : undefined;
+        if (team && (team.id !== selected || !team.overridden)) throw new Error("Selected project team is unavailable");
+        const node = roleNode(role, team?.nodes ?? readTeam());
+        const options = await checkWorkerPolicy(node, parent.cwd, paseo);
+        if (JSON.stringify(node) !== JSON.stringify(advertisedTeam.find(member => member.role === role)) ||
+          JSON.stringify(node) !== JSON.stringify(child.metadata?.[roleConfigKey]) ||
+          (child.metadata?.[projectTeamKey] ?? null) !== (selected ?? null) ||
+          (node.modeId && child.currentModeId !== node.modeId) || !matchesNativeWorkerOptions(options, child.options))
+          throw new Error("Collaborator configuration changed; create a new session");
+        if (child.status !== "idle" || child.pendingPermissions.length || child.backgroundWork?.count)
+          throw new Error("Wait for the collaborator to finish");
+        const queue = await handle.queue.list();
+        if (queue.held || queue.items.length) throw new Error("Resolve the collaborator queue first");
+        await handle.send(assignment, { activeTurnBehavior: "queue" });
+        return { text: `Follow-up assigned to ${role}.`, structuredContent: { agentId, role } };
+      } catch (error) { return { isError: true, text: String(error) }; }
+    },
+  });
+}

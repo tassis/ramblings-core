@@ -1,0 +1,1010 @@
+import { useEffect, useRef, useState } from "react";
+import { Modal, Icon, ProviderIcon, SettingsSelect, copyText } from "@getpaseo/plugin/client/ui";
+import { WorkEditorFields, type WorkEditorValue } from "./work-editor";
+import { TeamDashboard } from "./team-dashboard";
+import { ActivityIndicator, Animated, View, Text, Pressable, ScrollView, TextInput } from "react-native";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  useAgent,
+  useAgents,
+  usePaseo,
+  useRpc,
+  useWorkspace,
+  useWorkspaceLayout,
+  type PluginWorkspacePanelProps,
+  type PluginAgentPanelProps,
+} from "@getpaseo/plugin/client";
+import {
+  teamRpc,
+  saveTeamRpc,
+  workRpc,
+  previewRpc,
+  roleKey,
+  workKey,
+  defaultTeam,
+  defaultRolePolicy,
+  roleSkills,
+  changedBuiltInRoles,
+  isBuiltInRole,
+  builtInRoleHarnesses,
+  roleCapabilities,
+  supportedProviders,
+  portableTeamSchema,
+  presetNameSchema,
+  presetListRpc,
+  presetReadRpc,
+  presetSaveRpc,
+  deployPresetRpc,
+  permissionCheckRpc,
+  prepareRestrictedProviderRpc,
+  preparePrimaryProviderRpc,
+  retiredExecutionKey,
+  activatePresetRpc,
+  projectTeamRpc,
+  projectTeamSaveRpc,
+  missionControlRpc,
+  missionHandoffRpc,
+  executionAgentKey,
+  workBindRpc,
+  missionConfirmRpc,
+  missionRunKey,
+  missionRunSchema,
+  type RoleNode,
+  draftEditRpc,
+  objectiveSchema,
+  pendingTaskSchema,
+} from "../shared/contract";
+
+export function TeamPanel(
+  props: PluginWorkspacePanelProps | PluginAgentPanelProps,
+) {
+  const { theme, layout, workspaceId } = props;
+  const cwd = useWorkspace(workspaceId, (w) => w.directory);
+  const paseo = usePaseo();
+  const rpcTeam = useRpc(teamRpc);
+  const rpcSave = useRpc(saveTeamRpc);
+  const rpcProject = useRpc(projectTeamRpc);
+  const rpcProjectSave = useRpc(projectTeamSaveRpc);
+  const rpcMission = useRpc(missionControlRpc);
+  const rpcHandoff = useRpc(missionHandoffRpc);
+  const rpcBind = useRpc(workBindRpc);
+  const rpcConfirm = useRpc(missionConfirmRpc);
+  const rpcDraftEdit = useRpc(draftEditRpc);
+  const rpcWork = useRpc(workRpc);
+  const rpcPreview = useRpc(previewRpc);
+  const rpcPresetList = useRpc(presetListRpc);
+  const rpcPresetRead = useRpc(presetReadRpc);
+  const rpcPresetSave = useRpc(presetSaveRpc);
+  const rpcDeploy = useRpc(deployPresetRpc);
+  const rpcPermissionCheck = useRpc(permissionCheckRpc);
+  const rpcPrepareProvider = useRpc(prepareRestrictedProviderRpc);
+  const rpcPreparePrimary = useRpc(preparePrimaryProviderRpc);
+  const rpcActivate = useRpc(activatePresetRpc);
+  const cache = useQueryClient();
+  const team = useQuery({
+    queryKey: ["ramblings-team", props.host.id],
+    queryFn: () => rpcTeam({}),
+  });
+  const savedScope = props.tab.state as { projectMode?: boolean } | undefined;
+  const configurationKey = ["ramblings-current-configuration", props.host.id, cwd ?? workspaceId];
+  type ConfigurationState = { projectMode: boolean; draft: RoleNode[] | null };
+  const initialConfiguration: ConfigurationState = { projectMode: savedScope?.projectMode ?? true, draft: null };
+  const configuration = useQuery({
+    queryKey: configurationKey,
+    queryFn: () => initialConfiguration,
+    initialData: initialConfiguration,
+    enabled: false,
+    gcTime: Infinity,
+  }).data;
+  const { projectMode, draft } = configuration;
+  const setProjectMode = (project: boolean) => cache.setQueryData<ConfigurationState>(configurationKey, current => ({ ...(current ?? initialConfiguration), projectMode: project }));
+  const setDraft = (update: RoleNode[] | null | ((current: RoleNode[] | null) => RoleNode[] | null)) =>
+    cache.setQueryData<ConfigurationState>(configurationKey, current => ({
+      ...(current ?? initialConfiguration),
+      draft: typeof update === "function" ? update(current?.draft ?? null) : update,
+    }));
+  const savedView = props.tab.state as { mode?: string; selected?: string } | undefined;
+  const mode = "graph";
+  const [overlay, setOverlay] = useState(false);
+  const [drawerVisible, setDrawerVisible] = useState(false);
+  const [panelWidth, setPanelWidth] = useState(0);
+  const drawerSlide = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    if (overlay) setDrawerVisible(true);
+    const animation = Animated.timing(drawerSlide, { toValue: overlay ? 0 : 1, duration: 180, useNativeDriver: false });
+    animation.start(({ finished }) => {
+      if (finished && !overlay) setDrawerVisible(false);
+    });
+    return () => animation.stop();
+  }, [overlay, drawerSlide]);
+  const workspaceLayout = useWorkspaceLayout(workspaceId);
+  const projectTeam = useQuery({
+    queryKey: ["ramblings-project-team", props.host.id, cwd],
+    queryFn: () => rpcProject({ cwd: cwd! }),
+    enabled: !!cwd,
+  });
+  const works = useQuery({
+    queryKey: ["ramblings-work", props.host.id, cwd],
+    queryFn: () => rpcWork({ cwd: cwd! }),
+    enabled: !!cwd,
+    refetchInterval: 3000,
+  });
+  const providers = useQuery({
+    queryKey: ["ramblings-providers", props.host.id, cwd],
+    queryFn: () => paseo.providers.snapshot(cwd ? { cwd } : {}),
+    enabled: !!cwd,
+  });
+  const [editing, setEditing] = useState<string | null>(null);
+  const [showAdvancedPolicy, setShowAdvancedPolicy] = useState(false);
+  useEffect(() => setShowAdvancedPolicy(false), [editing]);
+  const [filter, setFilter] = useState("");
+  const [modelPicker, setModelPicker] = useState(false);
+  const [pickerProvider, setPickerProvider] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(savedView?.selected ?? null);
+  const [preview, setPreview] = useState("");
+  const [error, setError] = useState("");
+  const [presetName, setPresetName] = useState("");
+  const [portableText, setPortableText] = useState("");
+  const [showPresets, setShowPresets] = useState(false);
+  const [presetSource, setPresetSource] = useState<"project" | "user" | "builtin">(projectMode ? "project" : "user");
+  const [presetFilter, setPresetFilter] = useState("");
+  const [showAddRole, setShowAddRole] = useState(false);
+  const [showSave, setShowSave] = useState(false);
+  const [saveKind, setSaveKind] = useState<"current" | "named">("current");
+  const [saveToProject, setSaveToProject] = useState(projectMode);
+  const [exchangeMode, setExchangeMode] = useState<"import" | "export" | null>(null);
+  const [presetBusy, setPresetBusy] = useState(false);
+  const [presetError, setPresetError] = useState("");
+  const [editorDraft, setEditorDraft] = useState<RoleNode[] | null>(null);
+  const presets = useQuery({
+    queryKey: ["ramblings-presets", props.host.id],
+    queryFn: () => rpcPresetList({}),
+    enabled: showPresets,
+  });
+  const projectPresets = useQuery({
+    queryKey: ["ramblings-presets", props.host.id, cwd],
+    queryFn: () => rpcPresetList({ cwd: cwd! }),
+    enabled: showPresets && !!cwd,
+  });
+  const sourcePresets = presetSource === "project" ? projectPresets : presets;
+  const nodes =
+    draft ?? (projectMode ? projectTeam.data?.nodes : team.data?.nodes) ?? [];
+  const currentSource = projectMode && cwd && !projectTeam.data ? "Loading…" :
+    projectMode && projectTeam.data?.overridden ? "Project" :
+    team.data?.source === "builtin" ? "Built-in default" :
+    team.data?.source === "user" ? projectMode ? "User default (inherited)" : "User default" : "Loading…";
+  const needsRoleAccess = nodes.some(node => isBuiltInRole(node.role) &&
+    node.role !== "orchestrator" && node.role !== "conductor" && !node.permissionPolicy);
+  const saveDestinationNodes = saveToProject ? projectTeam.data?.nodes : team.data?.nodes;
+  const accessUpdates = changedBuiltInRoles(nodes, saveDestinationNodes ?? []).filter(node => {
+    const expected = defaultRolePolicy(node.role);
+    return node.permissionPolicy !== expected.permissionPolicy ||
+      (expected.permissionPolicy !== "managed-orchestration" && node.modeId !== expected.modeId) ||
+      node.provider === "opencode";
+  });
+  const incompatibleAccess = changedBuiltInRoles(nodes, saveDestinationNodes ?? []).filter(node =>
+    node.provider && supportedProviders.includes(node.provider) && !builtInRoleHarnesses(node.role).includes(node.provider));
+  const remainingRoles = team.data?.roles.filter(role => role.id !== "conductor" && !nodes.some(node => node.role === role.id)) ?? [];
+  const active = nodes.find((n) => n.role === editing);
+  const fixedRole = !!active && isBuiltInRole(active.role);
+  const fixedPolicy = active && fixedRole ? defaultRolePolicy(active.role) : undefined;
+  const displayedProvider = fixedRole ? active?.provider.replace(/^ramblings-(codex|opencode|omp|pi|claude)-(primary|worker)$/, "$1") : active?.provider;
+  const roleAccessMismatch = !!fixedPolicy && (active?.permissionPolicy !== fixedPolicy.permissionPolicy ||
+    (fixedPolicy.permissionPolicy !== "managed-orchestration" && active?.modeId !== fixedPolicy.modeId));
+  const choosePolicy = (permissionPolicy: NonNullable<RoleNode["permissionPolicy"]>) => {
+    if (!active) return;
+    if (permissionPolicy === active.permissionPolicy) return;
+    const modeId = permissionPolicy === "known-tool-read-only" ? "plan" : permissionPolicy === "known-tool-workspace-write" ? "build" : permissionPolicy === "approval-gated" ? "ask" : undefined;
+    change(active.role, { permissionPolicy, modeId, ...(permissionPolicy === "native" && !supportedProviders.includes(active.provider) ? { provider: "", model: "" } : {}) });
+    setModelPicker(false);
+  };
+  const commonPolicies: { value: NonNullable<RoleNode["permissionPolicy"]>; label: string; description: string }[] = active?.role === "orchestrator" ? [
+    { value: "managed-orchestration", label: "Managed team", description: "Dispatch configured roles through Ramblings" },
+    { value: "native", label: "Native", description: "Use provider permissions" },
+  ] : [
+    { value: "known-tool-read-only", label: "Read only", description: "No native edit or shell" },
+    { value: "known-tool-workspace-write", label: "Edit + approve", description: "Edit files; ask before commands" },
+    { value: "native", label: "Native", description: "Use provider permissions" },
+  ];
+  const advancedPolicies: { value: NonNullable<RoleNode["permissionPolicy"]>; label: string }[] = [
+    { value: "approval-gated", label: "OMP approval" },
+    { value: "restricted-read-only", label: "Codex read-only" },
+    { value: "restricted-workspace-write", label: "Codex workspace" },
+    { value: "isolated-read-only", label: "Host isolated read-only" },
+    { value: "isolated-workspace-write", label: "Host isolated workspace" },
+  ];
+  const permissionCheck = useQuery({
+    queryKey: ["ramblings-permission-check", props.host.id, cwd, active?.role, active?.provider, active?.permissionPolicy, active?.modeId],
+    queryFn: () => rpcPermissionCheck({ cwd: cwd!, node: active! }),
+    enabled: !!cwd && !!active && (!fixedRole || (!!active.provider && !supportedProviders.includes(active.provider) && !roleAccessMismatch)),
+    staleTime: 0,
+  });
+  const prepareProvider = useMutation({
+    mutationFn: ({ provider }: { provider: "codex" | "omp" | "opencode"; role: string; policy: RoleNode["permissionPolicy"] }) => rpcPrepareProvider({ provider }),
+    onSuccess: async (id, { provider, role, policy }) => {
+      await providers.refetch();
+      setDraft(current => (current ?? nodes).map(node => node.role === role && node.permissionPolicy === policy
+        ? { ...node, provider: id, model: node.provider === provider || node.provider === id ? node.model : "",
+            modeId: policy === "known-tool-read-only" ? "plan" : policy === "known-tool-workspace-write" ? "build" : policy === "approval-gated" ? "ask" : node.modeId }
+        : node));
+      setModelPicker(false);
+    },
+  });
+  const preparePrimary = useMutation({
+    mutationFn: ({ provider }: { provider: "codex" | "opencode" | "omp" | "pi" | "claude"; role: string }) => rpcPreparePrimary({ provider }),
+    onSuccess: async (id, { provider, role }) => {
+      await providers.refetch();
+      setDraft(current => (current ?? nodes).map(node => node.role === role && node.permissionPolicy === "managed-orchestration"
+        ? { ...node, provider: id, model: node.provider === provider || node.provider === id ? node.model : "", modeId: provider === "opencode" ? "build" : undefined }
+        : node));
+      setModelPicker(false);
+    },
+  });
+  const preparingAccess = prepareProvider.isPending || preparePrimary.isPending;
+  const isolatedPolicy = active?.permissionPolicy?.startsWith("isolated-");
+  const restrictedPolicy = active?.permissionPolicy?.startsWith("restricted-");
+  const approvalPolicy = active?.permissionPolicy === "approval-gated";
+  const knownToolPolicy = active?.permissionPolicy?.startsWith("known-tool-");
+  const requiredMode = active?.permissionPolicy === "known-tool-read-only" ? "plan" : active?.permissionPolicy === "known-tool-workspace-write" ? "build" : approvalPolicy ? "ask" : undefined;
+  const managedPrimary = active?.permissionPolicy === "managed-orchestration";
+  const availableProviders = providers.data?.entries.filter(p => p.enabled && p.status === "ready" && (fixedRole
+    ? builtInRoleHarnesses(active!.role).includes(p.provider) || (p.source === "custom" && p.provider === displayedProvider && permissionCheck.data?.status === "configured")
+    : isolatedPolicy || restrictedPolicy || approvalPolicy || knownToolPolicy || managedPrimary ? p.source === "custom" : supportedProviders.includes(p.provider))) ?? [];
+  const fixedModelReady = !fixedRole || (!!active?.model && availableProviders.some(provider => provider.provider === displayedProvider));
+  const activeProvider = providers.data?.entries.find(p => p.provider === active?.provider);
+  const defaultPermissionMode = activeProvider?.modes?.find(mode => mode.id === activeProvider.defaultModeId);
+  const currentPermissionMode = active?.modeId ? activeProvider?.modes?.find(mode => mode.id === active.modeId) : defaultPermissionMode;
+  const catalogProvider = pickerProvider ?? availableProviders.find(p => p.provider === displayedProvider)?.provider ?? availableProviders[0]?.provider;
+  const models = useQuery({
+    queryKey: ["ramblings-models", props.host.id, catalogProvider, cwd],
+    queryFn: () =>
+      paseo.providers.listModels(catalogProvider!, cwd ? { cwd } : {}),
+    enabled: modelPicker && !!catalogProvider,
+  });
+  const save = useMutation({
+    mutationFn: (project: boolean) =>
+      project ? rpcProjectSave({ cwd: cwd!, nodes }) : rpcSave({ nodes }),
+    onMutate: () => setError(""),
+    onSuccess: async (_, project) => {
+      setProjectMode(project);
+      props.tab.setState({ mode, selected, projectMode: project });
+      setDraft(null);
+      setEditing(null);
+      await cache.invalidateQueries({
+        queryKey: ["ramblings-team", props.host.id],
+      });
+      await cache.invalidateQueries({
+        queryKey: ["ramblings-project-team", props.host.id],
+      });
+      await cache.invalidateQueries({
+        queryKey: ["ramblings-project-teams", props.host.id],
+      });
+      if (agentRole === "conductor" && agentId && agentStatus === "idle") {
+        try { await rpcActivate({ agentId, project }); }
+        catch (error) { setError(`Preset saved; save and apply again to refresh the Conductor: ${String(error)}`); }
+      }
+      setShowSave(false);
+    },
+    onError: (e) => setError(String(e)),
+  });
+  const openSave = () => {
+    save.reset();
+    setError("");
+    setSaveToProject(projectMode);
+    setSaveKind("current");
+    setPresetError("");
+    setShowSave(true);
+  };
+  const change = (role: string, patch: Partial<RoleNode>) =>
+    setDraft(nodes.map((n) => (n.role === role ? { ...n, ...patch } : n)));
+  const conductors = useAgents({
+    hosts: [props.host.id],
+    where: agent => agent.workspaceId === workspaceId && !agent.background && agent.status !== "closed" && agent.metadata[roleKey] === "conductor",
+  });
+  const agentId = "agentId" in props ? props.params.agentId : conductors.length === 1 ? conductors[0].id : undefined;
+  const agentRole = useAgent(agentId ?? "", (agent) => agent.metadata[roleKey]);
+  const boundWork = useAgent(agentId ?? "", (agent) => agent.metadata[workKey]);
+  const rawRun = useAgent(agentId ?? "", (agent) => agent.metadata[missionRunKey]);
+  const agentStatus = useAgent(agentId ?? "", (agent) => agent.status);
+  const storedLinkedId = useAgent(agentId ?? "", (agent) => agent.metadata[executionAgentKey]);
+  const linkedAgent = useAgent(typeof storedLinkedId === "string" ? storedLinkedId : "");
+  const linkedWorkspace = useWorkspace(linkedAgent?.workspaceId ?? "");
+  const linkedId = linkedAgent && linkedWorkspace && !linkedWorkspace.archivingAt && !linkedAgent.metadata[retiredExecutionKey] ? linkedAgent.id : null;
+  const [showTeamEditor, setShowTeamEditor] = useState(false);
+  const executionId = agentRole === "conductor" && typeof linkedId === "string" ? linkedId : agentId;
+  const linkedRun = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.metadata[missionRunKey]);
+  const linkedStatus = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.status);
+  const linkedWork = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.metadata[workKey]);
+  const linkedWorkspaceId = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.workspaceId);
+  const parentId = useAgent(agentId ?? "", (agent) => agent.parentAgentId);
+  const parentRole = useAgent(parentId ?? "", (agent) => agent.metadata[roleKey]);
+  const parentWorkspaceId = useAgent(parentId ?? "", (agent) => agent.workspaceId);
+  const agentGroups = useAgents({
+    hosts: [props.host.id],
+    where: agent => agent.workspaceId === workspaceId && !agent.background,
+    groupBy: agent => agent.parentAgentId ?? "",
+    orderBy: "createdAt",
+  });
+  const missionRun = missionRunSchema.safeParse(executionId !== agentId ? linkedRun : rawRun).data;
+  const unconfiguredRoles = nodes.filter(node => !node.provider || !node.model).map(node => node.role);
+  const deployBlocker = agentStatus !== "idle" ? `Wait for the Conductor to become idle (currently ${agentStatus ?? "loading"}).` :
+    missionRun?.cleanupPending ? "Resolve Mission continuation cleanup first." :
+    missionRun?.status === "running" ? "Pause the current Mission before deploying a new team." :
+    !nodes.some(node => node.role === "orchestrator") ? "Add an Orchestrator to the team." :
+    unconfiguredRoles.length ? `Choose a harness and model for: ${unconfiguredRoles.join(", ")}.` : "";
+  const executionStatus = executionId !== agentId ? linkedStatus : agentStatus;
+  const missionControl = useMutation({
+    mutationFn: (action: "start" | "pause" | "cancel" | "recover" | "cleanup") =>
+      rpcMission({ agentId: executionId!, action, workId: typeof boundWork === "string" ? boundWork : undefined, runId: missionRun?.id }),
+    onError: (e) => setError(String(e)),
+  });
+  const selectedId =
+    selected ?? (typeof boundWork === "string" ? boundWork : null);
+  const item = works.data?.find((w) => w.id === selectedId);
+  const mission = item?.mission?.confirmed?.at(-1);
+  const proposal = item?.mission?.proposal;
+  const [workEditor, setWorkEditor] = useState<(WorkEditorValue & { workId: string; revision: number }) | null>(null);
+  const [workEditorError, setWorkEditorError] = useState("");
+  const openWorkEditor = (editor: WorkEditorValue) => {
+    if (!item) return;
+    setWorkEditorError("");
+    setWorkEditor({ ...editor, workId: item.id, revision: item.revision });
+  };
+  const editWork = useMutation({
+    mutationFn: async () => {
+      const editor = workEditor!;
+      const lines = (value?: string[]) => value?.map(line => line.trim()).filter(Boolean);
+      const edit = editor.operation === "propose_mission" ? { operation: editor.operation, objective: objectiveSchema.parse({
+        ...editor.value, constraints: lines(editor.value.constraints), non_goals: lines(editor.value.non_goals), decisions: lines(editor.value.decisions),
+      }) }
+        : editor.operation === "remove_task" ? { operation: editor.operation, taskId: pendingTaskSchema.shape.id.parse(editor.value) }
+        : { operation: editor.operation, task: pendingTaskSchema.parse({ ...editor.value, acceptance: lines(editor.value.acceptance) }) };
+      return rpcDraftEdit({ agentId: agentId!, workId: editor.workId, revision: editor.revision, edit });
+    },
+    onSuccess: () => {
+      setWorkEditor(null);
+      void cache.invalidateQueries({ queryKey: ["ramblings-work", props.host.id, cwd] });
+    },
+    onError: error => setWorkEditorError(String(error)),
+  });
+  const handoff = useMutation({
+    mutationFn: () => rpcHandoff({ agentId: agentId!, workId: item!.id, revision: item!.revision }),
+    onError: (e) => setError(String(e)),
+  });
+  const deploy = useMutation({
+    mutationFn: async ({ replace, expectedAgentId, saveProject }: { replace: boolean; expectedAgentId?: string; saveProject?: boolean }) => {
+      if (draft && saveProject === undefined) throw new Error("Save the current configuration before deploying");
+      const project = saveProject ?? projectMode;
+      const configuration = saveProject !== undefined || needsRoleAccess ? await save.mutateAsync(project) : nodes;
+      return rpcDeploy({ agentId: agentId!, nodes: configuration, project, replace, expectedAgentId });
+    },
+    onMutate: () => setError(""),
+    onSuccess: () => setShowTeamEditor(false),
+    onError: (e) => setError(String(e)),
+  });
+  const confirmation = useMutation({
+    mutationFn: () => rpcConfirm({ agentId: agentId!, workId: item!.id, revision: item!.revision }),
+    onSuccess: () => cache.invalidateQueries({ queryKey: ["ramblings-work", props.host.id, cwd] }),
+    onError: (e) => setError(String(e)),
+  });
+  const text = { color: theme.colors.foreground };
+  const muted = { color: theme.colors.foregroundMuted };
+  const button = (label: string, action: () => void, disabled = false) => (
+    <Pressable
+      accessibilityRole="button"
+      disabled={disabled}
+      onPress={action}
+      style={{
+        padding: 8,
+        opacity: disabled ? 0.5 : 1,
+        backgroundColor: theme.colors.surface1,
+        borderRadius: 5,
+        margin: 3,
+      }}
+    >
+      <Text style={text}>{label}</Text>
+    </Pressable>
+  );
+  const run = async (action: () => Promise<void>) => {
+    setError("");
+    try {
+      await action();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+  const loadPreset = async (name: string) => {
+    if (presetSource === "builtin") {
+      setDraft(structuredClone(defaultTeam));
+      setShowPresets(false);
+      return;
+    }
+    setPresetBusy(true);
+    setPresetError("");
+    try {
+      const preset = await rpcPresetRead({ name, cwd: presetSource === "project" ? cwd! : undefined });
+      setDraft(preset.nodes);
+      setShowPresets(false);
+    } catch (error) { setPresetError(String(error)); }
+    finally { setPresetBusy(false); }
+  };
+  const openImplementation = () => {
+    if (!executionId || !agentId) return;
+    try {
+      if (agentRole === "conductor" && linkedWorkspaceId && linkedWorkspaceId !== workspaceId) {
+        if (!props.navigation) throw new Error("This client does not support workspace navigation");
+        props.navigation.openWorkspace({ workspaceId: linkedWorkspaceId });
+        return;
+      }
+      const discussion = workspaceLayout.get().tabs.find(tab => tab.panelId === "paseo/agent" && tab.params.agentId === agentId);
+      const root = workspaceLayout.get().tabs.find(tab => tab.panelId === "paseo/agent" && tab.params.agentId === executionId);
+      const target = { panelId: "paseo/agent", params: { agentId: executionId } };
+      const separate = agentRole === "conductor" && !!discussion?.paneId;
+      const location = separate && root?.paneId === discussion.paneId
+        ? workspaceLayout.move(root.id, { type: "split", paneId: discussion.paneId!, side: "right" })
+        : workspaceLayout.open(target, { placement: separate ? { type: "split", paneId: discussion.paneId!, side: "right" } : { type: "beside" }, intent: "background" });
+      const descendants = new Set<string>([executionId]);
+      const visit = (id: string) => {
+        for (const child of agentGroups.find(group => group.key === id)?.items ?? []) {
+          if (descendants.has(child.id)) continue;
+          descendants.add(child.id);
+          visit(child.id);
+        }
+      };
+      visit(executionId);
+      for (const id of descendants) {
+        if (id === executionId) continue;
+        const existing = workspaceLayout.get().tabs.find(tab => tab.panelId === "paseo/agent" && tab.params.agentId === id);
+        if (location.paneId && existing && existing.paneId !== location.paneId)
+          workspaceLayout.move(existing.id, { type: "pane", paneId: location.paneId });
+        else if (!existing)
+          workspaceLayout.open({ panelId: "paseo/agent", params: { agentId: id } }, { placement: location.paneId ? { type: "pane", paneId: location.paneId } : { type: "focused" }, intent: "background" });
+      }
+      if (separate && discussion) {
+        const workTab = workspaceLayout.get().tabs.find(tab => tab.id === props.tab.id);
+        if (workTab && workspaceLayout.get().panes.find(pane => pane.id === workTab.paneId)?.kind !== "explorer")
+          workspaceLayout.move(workTab.id, { type: "explorer" });
+        else workspaceLayout.open({ panelId: "work", params: { agentId } }, { placement: { type: "explorer" } });
+        workspaceLayout.explorer.show();
+        workspaceLayout.focus(discussion.id);
+      }
+    } catch (error) {
+      setError(String(error));
+    }
+  };
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0, padding: layout.compact ? 10 : 16 }} onLayout={event => setPanelWidth(event.nativeEvent.layout.width)}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", flexShrink: 1 }}>
+        {deploy.isPending ? <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8 }}>
+          <ActivityIndicator size="small" color={theme.colors.accent} />
+          <Text style={text}>Deploying…</Text>
+        </View> : button(agentRole === "conductor" ? linkedId ? "Deploy new team" : "Deploy team" : "Configure team", () => { setSaveToProject(projectMode); setShowTeamEditor(true); }, save.isPending)}
+        {agentRole === "conductor" && typeof linkedId === "string" ? button("Open implementation", openImplementation) : null}
+        {agentRole === "orchestrator" && parentRole === "conductor" && parentWorkspaceId && parentWorkspaceId !== workspaceId && props.navigation
+          ? button("Back to Conductor", () => props.navigation!.openWorkspace({ workspaceId: parentWorkspaceId })) : null}
+        </View>
+        <Pressable accessibilityRole="button" accessibilityLabel={overlay ? "Hide Work Items" : "Show Work Items"} accessibilityState={{ expanded: overlay }}
+          onPress={() => setOverlay(value => !value)} style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, margin: 3, borderRadius: 6, backgroundColor: overlay ? theme.colors.surface2 : theme.colors.surface1 }}>
+          <Icon name={overlay ? "PanelRightClose" : "PanelRightOpen"} size={15} color={theme.colors.foreground} />
+          <Text style={text}>Work{missionRun ? ` · ${missionRun.status}` : ""}</Text>
+        </Pressable>
+      </View>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
+        <Icon name={currentSource === "Project" ? "Folder" : currentSource === "Built-in default" ? "Layers" : "User"} size={13} color={theme.colors.foregroundMuted} />
+        <Text style={{ ...muted, fontSize: 12 }}>Current: {currentSource}</Text>
+        {draft ? <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>· Unsaved changes</Text> : null}
+      </View>
+      {error || team.error || works.error ? (
+        <Text style={text}>{error || String(team.error || works.error)}</Text>
+      ) : null}
+      <View style={{ flex: 1, minHeight: 0, marginTop: 10, position: "relative", overflow: "hidden" }}>
+        {linkedId || agentRole === "orchestrator" ? <View style={{ flex: 1, minHeight: 0 }}>
+          <TeamDashboard {...props} rootAgentId={agentId} linkedExecutionId={linkedId ?? undefined} linkedWorkspaceId={linkedWorkspaceId ?? undefined} />
+        </View> : <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8 }}>
+          <Text style={muted}>No implementation team deployed.</Text>
+          {button("Configure team", () => { setSaveToProject(projectMode); setShowTeamEditor(true); })}
+        </View>}
+        <Modal title={linkedId ? "Deploy new team" : "Team configuration"} open={showTeamEditor && !editing && !showAddRole && !showPresets && !showSave && !exchangeMode && !preview} onOpenChange={open => { if (!open && !deploy.isPending && !save.isPending) setShowTeamEditor(false); }}>
+          <Modal.Content>
+            {deploy.isPending ? <View accessibilityRole="progressbar" style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 12, borderRadius: 8, backgroundColor: theme.colors.surface1 }}>
+              <ActivityIndicator color={theme.colors.accent} />
+              <View style={{ flex: 1, gap: 3 }}>
+                <Text style={{ ...text, fontWeight: "600" }}>{save.isPending ? "Saving configuration…" : "Deploying team…"}</Text>
+                <Text style={muted}>{save.isPending ? "Preparing role access and saving models." : "Checking the current team, creating sessions and switching execution."}</Text>
+              </View>
+            </View> : null}
+            <Text style={muted}>Current: {currentSource}{draft ? " · Unsaved changes" : ""}</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+              {button("Load preset", () => { setPresetError(""); setPresetSource(projectMode && cwd ? "project" : "user"); setPresetFilter(""); setShowPresets(true); }, deploy.isPending || save.isPending)}
+              {button("Save preset", openSave, !nodes.length || save.isPending || deploy.isPending)}
+              {button("Import / export", () => { setPresetError(""); setPortableText(""); setExchangeMode("import"); }, deploy.isPending || save.isPending)}
+              {button("+ Role", () => setShowAddRole(true), !remainingRoles.length || save.isPending || deploy.isPending)}
+            </View>
+            <View style={{ gap: 10 }}>
+          {nodes.filter(node => node.role !== "conductor").map((node) => (
+            <View
+              key={node.role}
+              style={{
+                padding: 10,
+                width: "100%",
+                gap: 5,
+                backgroundColor: theme.colors.surface1,
+                borderRadius: 8,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                {node.provider ? <ProviderIcon provider={node.provider} size={18} color={theme.colors.foreground} /> : null}
+                <Text style={{ ...text, fontSize: 16, fontWeight: "600", flex: 1 }}>{node.role}</Text>
+                {button("Edit", () => { setEditorDraft(draft); setEditing(node.role); setFilter(""); }, deploy.isPending || save.isPending)}
+              </View>
+              <Text style={muted}>
+                {node.provider || "No provider"} / {node.model || "No model"}
+              </Text>
+              <Text style={muted}>{Object.entries(roleCapabilities(node)).map(([capability, access]) => `${capability}: ${access}`).join(" · ")}</Text>
+                  <Text style={muted}>{roleSkills(node).join(", ") || "Role instructions only"}</Text>
+                  {node.prompt ? <Text numberOfLines={2} style={muted}>{node.prompt}</Text> : null}
+              <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+                {button("Remove", () =>
+                  setDraft(nodes.filter((n) => n.role !== node.role)),
+                  deploy.isPending || save.isPending,
+                )}
+                {button(
+                  "Preview",
+                  () =>
+                    void run(async () => {
+                      if (cwd)
+                        setPreview(
+                          (
+                            await rpcPreview({
+                              projectTeam: projectMode,
+                              cwd,
+                              role: node.role,
+                              workId: item?.id,
+                            })
+                          ).text,
+                        );
+                    }),
+                  !!draft || !node.model || !cwd || deploy.isPending || save.isPending,
+                )}
+              </View>
+
+            </View>
+          ))}
+            </View>
+            {error ? <Text style={{ color: theme.colors.statusDanger }}>{error}</Text> : null}
+            {agentRole === "conductor" ? <>
+              {draft ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <Text style={muted}>Save configuration to:</Text>
+                {button(`${saveToProject ? "✓ " : ""}Project`, () => setSaveToProject(true), !cwd)}
+                {button(`${!saveToProject ? "✓ " : ""}User default`, () => setSaveToProject(false))}
+              </View> : null}
+              {deployBlocker ? <Text style={{ color: theme.colors.statusWarning }}>{deployBlocker}</Text> : null}
+              {linkedId ? <Text style={muted}>Deploy creates fresh sessions and retains the previous workspace.</Text> : null}
+              {button(deploy.isPending ? "Deploying…" : linkedId ? "Deploy new team" : "Deploy", () => deploy.mutate({ replace: !!linkedId, expectedAgentId: linkedId ?? undefined, saveProject: draft ? saveToProject : undefined }), !!deployBlocker || deploy.isPending || save.isPending || (!!draft && saveToProject && !cwd))}
+            </> : null}
+          </Modal.Content>
+        </Modal>
+        {overlay || drawerVisible ? <Animated.View pointerEvents={overlay ? "auto" : "none"} accessibilityElementsHidden={!overlay} importantForAccessibility={overlay ? "auto" : "no-hide-descendants"} style={{ position: "absolute", right: 0, top: 4, bottom: 4, width: Math.min(380, Math.max(0, panelWidth - 24)), borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface0, elevation: 8, shadowColor: theme.colors.foreground, shadowOpacity: 0.13, shadowRadius: 12, zIndex: 20, transform: [{ translateX: drawerSlide.interpolate({ inputRange: [0, 1], outputRange: [0, Math.min(400, panelWidth)] }) }] }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 12, borderBottomWidth: 1, borderColor: theme.colors.border }}>
+          <Text style={{ ...text, fontSize: 15, fontWeight: "600" }}>Work Items</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Close Work Items" onPress={() => setOverlay(false)} style={{ padding: 5 }}><Icon name="X" size={17} color={theme.colors.foregroundMuted} /></Pressable>
+        </View>
+        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10 }}>
+        <View style={{ minWidth: 0 }}>
+          {agentId && missionRun ? (
+            <View style={{ gap: 4, padding: 8 }}>
+              <Text style={text}>Mission execution: {missionRun.status}</Text>
+              <Text style={muted}>{missionRun.workId}{executionId !== agentId ? ` · Orchestrator ${executionId}` : ""}</Text>
+              {missionRun.reason ? <Text style={muted}>{missionRun.reason}</Text> : null}
+              {missionRun.cleanupPending ? <>
+                <Text style={muted}>Queued continuation cleanup is pending.</Text>
+                {button("Retry continuation cleanup", () => missionControl.mutate("cleanup"), missionControl.isPending)}
+              </> : null}
+              {missionRun.status === "running" ? <>
+                {button("Pause after current turn", () => missionControl.mutate("pause"), missionControl.isPending)}
+                {button("Recover interrupted run", () => missionControl.mutate("recover"), missionControl.isPending || !["idle", "closed", "error"].includes(executionStatus ?? ""))}
+              </> : null}
+              {missionRun.status === "running" || missionRun.status === "paused"
+                ? button("Cancel continuation", () => missionControl.mutate("cancel"), missionControl.isPending)
+                : null}
+            </View>
+          ) : null}
+          {works.data?.map((w) => (
+            <View key={w.id}>
+              {button(
+                (w.id === selectedId ? "✓ " : "") + w.title + " · " + w.status,
+                () => { setSelected(w.id); props.tab.setState({ mode, selected: w.id, projectMode }); },
+              )}
+            </View>
+          ))}
+          {!works.data?.length ? (
+            <Text style={muted}>No tracked work in this project.</Text>
+          ) : null}
+          {item ? (
+            <View style={{ padding: 8 }}>
+              <Text style={text}>
+                {item.title} · revision {item.revision}
+              </Text>
+              <Text style={muted}>{item.id}</Text>
+              {agentId
+                ? button(
+                    "Bind selected Work Item to this agent",
+                    () =>
+                      void run(async () => {
+                        if (typeof agentRole !== "string")
+                          throw new Error("Activate a Ramblings role first");
+                         await rpcBind({ agentId, workId: item.id });
+                      }),
+                     missionRun?.status === "running" || !!missionRun?.cleanupPending || agentStatus !== "idle",
+                  )
+                : null}
+               {agentId && (agentRole === "orchestrator" || agentRole === "conductor") && boundWork === item.id && missionRun?.status !== "running"
+                 ? button(agentRole === "conductor" && linkedWork !== item.id ? "Start Mission with Orchestrator" : "Start / resume Mission",
+                     () => agentRole === "conductor" && linkedWork !== item.id ? handoff.mutate() : missionControl.mutate("start"),
+                     handoff.isPending || missionControl.isPending || confirmation.isPending || !!missionRun?.cleanupPending || agentStatus !== "idle" ||
+                     (agentRole === "conductor" && linkedWork === item.id && executionStatus !== "idle") || item.status !== "active" || !mission || !!proposal)
+                 : null}
+              <Text style={{ ...text, fontWeight: "600", marginTop: 8 }}>
+                Mission
+              </Text>
+              <Text style={text}>
+                {mission?.objective ??
+                  item.mission?.proposal?.objective ??
+                  "No mission"}
+              </Text>
+              {agentRole === "conductor" && boundWork === item.id && ["draft", "active"].includes(item.status) ? button("Edit Mission proposal", () => openWorkEditor({ operation: "propose_mission", value: proposal ?? mission ?? { objective: "", acceptance: [{ id: "A1", text: "" }] } })) : null}
+               {proposal ? (
+                 <View style={{ gap: 4, paddingVertical: 8 }}>
+                   <Text style={text}>Pending Mission proposal: {proposal.objective}</Text>
+                   {([["Constraints", proposal.constraints], ["Non-goals", proposal.non_goals], ["Decisions", proposal.decisions]] as const).map(([label, values]) => (
+                     <View key={label}>
+                       <Text style={muted}>{label}: {values?.join("; ") || "None"}</Text>
+                     </View>
+                   ))}
+                   <Text style={text}>Proposed acceptance criteria</Text>
+                   {proposal.acceptance.map(c => <Text key={c.id} style={muted}>{c.id}: {c.text}</Text>)}
+                   <Text style={muted}>Confirmation replaces the current objective and clears previous acceptance evidence.</Text>
+                    {agentId && (agentRole === "orchestrator" || agentRole === "conductor") && boundWork === item.id
+                     ? button("Confirm displayed Mission proposal", () => confirmation.mutate(),
+                        confirmation.isPending || missionControl.isPending || agentStatus !== "idle" || missionRun?.status === "running" || !!missionRun?.cleanupPending)
+                     : null}
+                 </View>
+               ) : null}
+              {(
+                [
+                  ["Constraints", mission?.constraints],
+                  ["Non-goals", mission?.non_goals],
+                  ["Decisions", mission?.decisions],
+                ] as const
+              ).map(([label, values]) =>
+                values?.length ? (
+                  <View key={label}>
+                    <Text style={text}>{label}</Text>
+                    {values.map((value, index) => (
+                      <Text key={index} style={muted}>
+                        {value}
+                      </Text>
+                    ))}
+                  </View>
+                ) : null,
+              )}
+              {mission?.acceptance.map((c) => (
+                <View key={c.id}>
+                  <Text style={muted}>
+                    {item.mission?.evidence?.[c.id] ? "✓" : "○"} {c.text}
+                  </Text>
+                  {item.mission?.evidence?.[c.id] ? (
+                    <Text style={muted}>{item.mission.evidence[c.id]}</Text>
+                  ) : null}
+                </View>
+              ))}
+              <Text style={{ ...text, fontWeight: "600", marginTop: 8 }}>
+                Checklist
+              </Text>
+              <Text style={muted}>{item.checklist?.filter(t => t.status === "completed" || t.status === "skipped").length ?? 0} / {item.checklist?.length ?? 0} settled</Text>
+              {agentRole === "conductor" && boundWork === item.id && ["draft", "active"].includes(item.status) ? button("Add pending task", () => openWorkEditor({ operation: "add_task", value: { id: "", title: "" } })) : null}
+              {item.checklist?.map((t) => (
+                <View key={t.id} style={{ paddingVertical: 4 }}>
+                  <Text style={text}>
+                    {t.status} · {t.title}
+                  </Text>
+                  {t.evidence || t.blocker ? (
+                    <Text style={muted}>{t.evidence || t.blocker}</Text>
+                  ) : null}
+                  {agentRole === "conductor" && boundWork === item.id && t.status === "pending" && !t.evidence && ["draft", "active"].includes(item.status) ? <>
+                    {button("Edit task", () => openWorkEditor({ operation: "edit_task", value: pendingTaskSchema.parse(t) }))}
+                    {button("Remove task", () => openWorkEditor({ operation: "remove_task", value: t.id }))}
+                  </> : null}
+                </View>
+              ))}
+            </View>
+          ) : null}
+          {agentId && typeof boundWork === "string"
+            ? button(
+                "Clear agent Work Item",
+                () =>
+                  void run(async () => {
+                     await rpcBind({ agentId, workId: null });
+                  }),
+                 missionRun?.status === "running" || !!missionRun?.cleanupPending || agentStatus !== "idle",
+              )
+            : null}
+        </View>
+        </ScrollView></Animated.View> : null}
+      </View>
+              {active ? (
+                <Modal title={`Edit ${active.role}`} open onOpenChange={open => { if (!open && !save.isPending && !preparingAccess) { setDraft(editorDraft); setEditing(null); setModelPicker(false); } }}>
+                  <Modal.Content>
+                  <Text style={muted}>Changes update the current configuration. Save to keep them.</Text>
+                  {save.error ? <Text style={{ color: theme.colors.statusDanger }}>{String(save.error)}</Text> : null}
+                  <Text style={{ ...text, fontWeight: "600" }}>Access</Text>
+                  {fixedPolicy ? <>
+                    <Text style={muted}>Defined by the {active.role} role.</Text>
+                    {roleAccessMismatch ? <Text style={muted}>Role access will be updated when saved.</Text> : null}
+                  </> : <>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    {commonPolicies.map(policy => {
+                      const selected = active.permissionPolicy === policy.value || (!active.permissionPolicy && active.role === "orchestrator" && policy.value === "native");
+                      return <Pressable key={policy.value} accessibilityRole="button" accessibilityState={{ selected }} disabled={preparingAccess} onPress={() => choosePolicy(policy.value)}
+                        style={{ flexGrow: 1, flexBasis: 105, borderWidth: 1, borderColor: selected ? theme.colors.accent : theme.colors.border, borderRadius: 8, padding: 10, gap: 4, backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1 }}>
+                        <Text style={{ ...text, fontWeight: "600" }}>{policy.label}</Text>
+                        <Text style={{ ...muted, fontSize: 11 }}>{policy.description}</Text>
+                      </Pressable>;
+                    })}
+                  </View>
+                  {active.role !== "orchestrator" ? <>
+                    {button(showAdvancedPolicy || advancedPolicies.some(policy => policy.value === active.permissionPolicy) ? "Other access policies" : "Advanced access policies", () => setShowAdvancedPolicy(value => !value))}
+                    {showAdvancedPolicy || advancedPolicies.some(policy => policy.value === active.permissionPolicy) ? <SettingsSelect
+                      label="Advanced"
+                      value={advancedPolicies.some(policy => policy.value === active.permissionPolicy) ? active.permissionPolicy! : ""}
+                      options={[{ value: "", label: "Select policy" }, ...advancedPolicies]}
+                      disabled={preparingAccess}
+                      onValueChange={policy => { if (policy) choosePolicy(policy); }}
+                    /> : null}
+                  </> : null}
+                  </>}
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    {Object.entries(roleCapabilities(fixedPolicy ? { ...active, ...fixedPolicy } : active)).map(([capability, access]) =>
+                      <View key={capability} style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 8, flexGrow: 1 }}>
+                        <Text style={{ ...muted, fontSize: 11 }}>{capability}</Text>
+                        <Text style={{ color: access.toLowerCase().includes("denied") ? theme.colors.statusDanger : access === "Ask" ? theme.colors.statusWarning : theme.colors.foreground }}>{access}</Text>
+                      </View>)}
+                  </View>
+                  {fixedRole && (!active.provider || supportedProviders.includes(active.provider) || roleAccessMismatch) ?
+                    <Text style={muted}>The matching provider profile is configured automatically on Save.</Text> :
+                    <Text style={{ color: permissionCheck.data?.status === "blocked" ? theme.colors.statusDanger : theme.colors.foregroundMuted }}>
+                      {permissionCheck.isPending ? "Checking execution prerequisites…" : permissionCheck.error ? String(permissionCheck.error) : permissionCheck.data?.detail}
+                    </Text>}
+                  {!fixedRole && (restrictedPolicy || approvalPolicy || knownToolPolicy) && permissionCheck.data?.status !== "configured" ? <>
+                    {button(prepareProvider.isPending ? "Preparing…" : "Set up worker access", () => prepareProvider.mutate({ provider: approvalPolicy ? "omp" : knownToolPolicy ? "opencode" : "codex", role: active.role, policy: active.permissionPolicy }), preparingAccess)}
+                    <Text style={muted}>Creates or selects the dedicated provider for this policy.</Text>
+                    {prepareProvider.error ? <Text style={{ color: theme.colors.statusDanger }}>{String(prepareProvider.error)}</Text> : null}
+                  </> : null}
+                  {!fixedRole && managedPrimary && permissionCheck.data?.status !== "configured" ? <>
+                    <Text style={muted}>Set up a dedicated provider for the managed team.</Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+                      {(["opencode", "omp", "codex", "pi", "claude"] as const).filter(id => providers.data?.entries.some(p => p.provider === id && p.enabled && p.status === "ready")).map(id =>
+                        <View key={id}>{button(`Set up ${id}`, () => preparePrimary.mutate({ provider: id, role: active.role }), preparingAccess)}</View>)}
+                    </View>
+                    {preparePrimary.error ? <Text style={{ color: theme.colors.statusDanger }}>{String(preparePrimary.error)}</Text> : null}
+                  </> : null}
+                  <Text style={muted}>Harness / Model</Text>
+                  <Pressable accessibilityRole="button" accessibilityLabel="Select model" accessibilityState={{ expanded: modelPicker }}
+                    disabled={preparingAccess}
+                    onPress={() => {
+                      setPickerProvider(availableProviders.find(p => p.provider === displayedProvider)?.provider ?? availableProviders[0]?.provider ?? null);
+                      setFilter("");
+                      setModelPicker(!modelPicker);
+                    }} style={{ padding: 10, borderRadius: 7, borderWidth: 1, borderColor: modelPicker ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface1, flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    {displayedProvider ? <ProviderIcon provider={displayedProvider} size={16} color={theme.colors.foreground} /> : null}
+                    <Text style={{ ...text, flex: 1 }} numberOfLines={1}>{active.model || "Select model"}</Text>
+                    <Icon name="ChevronDown" size={15} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                  {displayedProvider && !providers.isPending && !availableProviders.some(p => p.provider === displayedProvider) ? <Text style={{ color: theme.colors.statusWarning }}>This harness cannot use the role's required access. Select a supported harness and model.</Text> : null}
+                  {modelPicker ? <View style={{ borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, overflow: "hidden" }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}>
+                      <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
+                      <TextInput value={filter} onChangeText={setFilter} placeholder="Search models..." placeholderTextColor={theme.colors.foregroundMuted} style={{ ...text, flex: 1, padding: 3 }} />
+                    </View>
+                    <View style={{ flexDirection: "row", minHeight: 220 }}>
+                      <View style={{ width: layout.compact ? 100 : 138, borderRightWidth: 1, borderColor: theme.colors.border }}>
+                        {availableProviders.map(provider => <Pressable key={provider.provider} accessibilityRole="button" accessibilityState={{ selected: catalogProvider === provider.provider }}
+                          onPress={() => setPickerProvider(provider.provider)}
+                          style={{ padding: 10, flexDirection: "row", gap: 6, alignItems: "center", backgroundColor: catalogProvider === provider.provider ? theme.colors.surface2 : theme.colors.surface0 }}>
+                          <ProviderIcon provider={provider.provider} size={15} color={theme.colors.foreground} />
+                          <Text numberOfLines={1} style={{ ...text, flex: 1, fontSize: 12 }}>{provider.label ?? provider.provider}</Text>
+                        </Pressable>)}
+                      </View>
+                      <ScrollView style={{ flex: 1, maxHeight: 300 }} contentContainerStyle={{ padding: 5 }}>
+                        {providers.error || models.error ? <Text style={{ color: theme.colors.statusDanger, padding: 8 }}>{String(providers.error || models.error)}</Text> : null}
+                        {providers.isPending || (catalogProvider && models.isPending) ? <Text style={muted}>Loading models…</Text> : null}
+                        {!providers.isPending && !availableProviders.length ? <Text style={muted}>{isolatedPolicy || restrictedPolicy ? "No dedicated custom provider is available." : "No available supported providers."}</Text> : null}
+                        {(models.data?.models ?? []).filter(m => m.isSelectable !== false && (m.label + " " + m.id + " " + (m.description ?? "")).toLowerCase().includes(filter.toLowerCase())).map(model => <Pressable key={model.id} accessibilityRole="button" accessibilityLabel={model.label}
+                          onPress={() => {
+                            if (!catalogProvider) return;
+                            change(active.role, { provider: catalogProvider, model: model.id,
+                              ...(fixedPolicy ? { ...fixedPolicy, ...(active.role === "orchestrator" && catalogProvider !== "opencode" ? { modeId: undefined } : {}) } :
+                                active.provider !== catalogProvider ? { modeId: requiredMode ?? (managedPrimary && catalogProvider === "ramblings-opencode-primary" ? "build" : undefined) } : {}) });
+                            setModelPicker(false);
+                          }} style={{ padding: 8, gap: 3, borderRadius: 5, backgroundColor: displayedProvider === catalogProvider && active.model === model.id ? theme.colors.surface2 : theme.colors.surface0 }}>
+                          <Text style={text} numberOfLines={1}>{displayedProvider === catalogProvider && active.model === model.id ? "✓ " : ""}{model.label}</Text>
+                          <Text style={{ ...muted, fontSize: 11 }} numberOfLines={2}>{model.description || model.id}</Text>
+                        </Pressable>)}
+                      </ScrollView>
+                    </View>
+                  </View> : null}
+                  {!fixedRole ? <SettingsSelect
+                    label="Permission mode"
+                    value={active.modeId ?? ""}
+                    options={[
+                      { value: "", label: `Provider default${defaultPermissionMode ? ` (${defaultPermissionMode.label})` : ""}` },
+                      ...(activeProvider?.modes ?? []).map(mode => ({ value: mode.id, label: mode.label })),
+                      ...(active.modeId && !activeProvider?.modes?.some(mode => mode.id === active.modeId) ? [{ value: active.modeId, label: `${active.modeId} (saved)` }] : []),
+                    ]}
+                    onValueChange={modeId => change(active.role, { modeId: modeId || undefined })}
+                    disabled={!active.provider || !!requiredMode}
+                    hint={currentPermissionMode?.description ?? "Native provider permission mode for newly created sessions. Enforcement depends on the provider."}
+                  /> : null}
+                  {currentPermissionMode?.colorTier === "dangerous" ? <Text style={{ color: theme.colors.statusDanger }}>This mode permits broad execution without approval prompts.</Text> : null}
+                  {fixedRole ? <Text style={muted}>Only harnesses supporting this role's access are shown.</Text> :
+                    <Text style={muted}>Skills and role instructions guide behavior; they do not restrict tool access. Choose the provider's permission mode to control execution permissions.</Text>}
+                  <Text style={text}>Ramblings Skills</Text>
+                  {fixedRole ? <Text style={muted}>{roleSkills(active).join(", ") || "Role instructions only"}</Text> : <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+                    {team.data?.skills.map((s) => (
+                      <View key={s.id}>
+                        {button(
+                          (active.skills.includes(s.id) ? "✓ " : "") + s.id,
+                          () =>
+                            change(active.role, {
+                              skills: active.skills.includes(s.id)
+                                ? active.skills.filter((id) => id !== s.id)
+                                : [...active.skills, s.id],
+                            }),
+                        )}
+                      </View>
+                    ))}
+                  </View>}
+                  <Text style={muted}>Your harness's own skills remain available.</Text>
+                  <Text style={text}>Additional role instructions</Text>
+                  <TextInput multiline value={active.prompt ?? ""} onChangeText={prompt => change(active.role, { prompt })}
+                    placeholder="Optional instructions for this role"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={{ ...text, minHeight: 90, padding: 8, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6 }} />
+                  {button("Apply", () => {
+                    if (roleAccessMismatch && fixedPolicy) change(active.role, fixedPolicy);
+                    setModelPicker(false); setEditing(null);
+                  }, save.isPending || preparingAccess || !fixedModelReady)}
+                  {button("Remove role from preset", () => { setDraft(nodes.filter(node => node.role !== active.role)); setEditing(null); setModelPicker(false); }, save.isPending || preparingAccess)}
+                  {button("Cancel", () => { setDraft(editorDraft); setEditing(null); setModelPicker(false); }, save.isPending || preparingAccess)}
+                  </Modal.Content>
+                </Modal>
+              ) : null}
+      <Modal title="Add role" open={showAddRole} onOpenChange={setShowAddRole}>
+        <Modal.Content>
+          {remainingRoles.map(role => <View key={role.id}>{button(role.id, () => {
+            setEditorDraft(draft);
+            setDraft([...nodes, { role: role.id, provider: "", model: "", skills: roleSkills({ role: role.id, skills: [] }), ...defaultRolePolicy(role.id) }]);
+            setShowAddRole(false);
+            setFilter("");
+            setEditing(role.id);
+          })}</View>)}
+        </Modal.Content>
+      </Modal>
+      <Modal title="Load preset" open={showPresets} onOpenChange={open => { if (!presetBusy) setShowPresets(open); }}>
+        <Modal.Content>
+          <Text style={muted}>Current: {currentSource}</Text>
+          {draft ? <Text style={{ color: theme.colors.statusWarning }}>Selecting another preset replaces your unsaved configuration.</Text> : null}
+          {presetError ? <Text style={{ color: theme.colors.statusDanger }}>{presetError}</Text> : null}
+          <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, overflow: "hidden" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}>
+              <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
+              <TextInput value={presetFilter} onChangeText={setPresetFilter} placeholder="Search presets…" placeholderTextColor={theme.colors.foregroundMuted} style={{ ...text, flex: 1, padding: 3 }} />
+            </View>
+            <View style={{ flexDirection: "row", minHeight: 185 }}>
+              <View style={{ width: layout.compact ? 96 : 126, borderRightWidth: 1, borderColor: theme.colors.border }}>
+                {([{ id: "project", label: "Project", icon: "Folder" }, { id: "user", label: "User", icon: "User" }, { id: "builtin", label: "Built-in", icon: "Layers" }] as const)
+                  .filter(source => source.id !== "project" || cwd).map(source =>
+                    <Pressable key={source.id} accessibilityRole="button" accessibilityState={{ selected: presetSource === source.id }} disabled={presetBusy}
+                      onPress={() => { setPresetSource(source.id); setPresetFilter(""); setPresetError(""); }}
+                      style={{ flexDirection: "row", gap: 7, alignItems: "center", padding: 10, backgroundColor: presetSource === source.id ? theme.colors.surface2 : theme.colors.surface0 }}>
+                      <Icon name={source.icon} size={15} color={theme.colors.foreground} />
+                      <Text style={{ ...text, fontSize: 12 }}>{source.label}</Text>
+                    </Pressable>)}
+              </View>
+              <ScrollView style={{ flex: 1, maxHeight: 300 }} contentContainerStyle={{ padding: 5 }}>
+                <Text style={{ ...muted, fontSize: 11, padding: 8 }}>{presetSource === "builtin" ? "Built-in templates" : presetSource === "project" ? "Project presets" : "User presets"}</Text>
+                {presetSource !== "builtin" && sourcePresets.error ? <Text style={{ color: theme.colors.statusDanger, padding: 8 }}>{String(sourcePresets.error)}</Text> : null}
+                {presetSource !== "builtin" && sourcePresets.isPending ? <Text style={{ ...muted, padding: 8 }}>Loading presets…</Text> : null}
+                {presetSource !== "builtin" && sourcePresets.data?.length === 0 ? <Text style={{ ...muted, padding: 8 }}>No saved presets yet.</Text> : null}
+                {(presetSource === "builtin"
+                  ? [{ name: "@default", label: "Default team", detail: "Six built-in execution roles with predefined access" }]
+                  : (sourcePresets.data ?? []).map(name => ({ name, label: name, detail: "Saved preset" }))
+                ).filter(preset => preset.label.toLowerCase().includes(presetFilter.trim().toLowerCase())).map(preset => (
+                    <Pressable key={preset.name} accessibilityRole="button" accessibilityLabel={preset.label}
+                      disabled={presetBusy || save.isPending}
+                      onPress={() => void loadPreset(preset.name)}
+                      style={{ padding: 8, gap: 3, borderRadius: 5, opacity: presetBusy ? 0.5 : 1, backgroundColor: theme.colors.surface0 }}>
+                      <Text style={text} numberOfLines={1}>{preset.label}</Text>
+                      <Text style={{ ...muted, fontSize: 11 }} numberOfLines={2}>{preset.detail}</Text>
+                    </Pressable>
+                  ))}
+              </ScrollView>
+            </View>
+          </View>
+          <Text style={{ ...muted, fontSize: 12 }}>{presetBusy ? "Loading preset…" : "Select a preset to open it. Templates and saved copies become editable drafts."}</Text>
+        </Modal.Content>
+      </Modal>
+      <Modal title="Import / export preset" open={exchangeMode !== null} onOpenChange={open => { if (!open) setExchangeMode(null); }}>
+        <Modal.Content>
+          <View style={{ flexDirection: "row", gap: 6 }}>
+            {button(`${exchangeMode === "import" ? "✓ " : ""}Import`, () => { setPresetError(""); setExchangeMode("import"); })}
+            {button(`${exchangeMode === "export" ? "✓ " : ""}Export`, () => { setPresetError(""); setExchangeMode("export"); })}
+          </View>
+          {presetError ? <Text style={{ color: theme.colors.statusDanger }}>{presetError}</Text> : null}
+          {exchangeMode === "import" ? <>
+            <Text style={muted}>{draft ? "Import replaces your unsaved configuration." : "Import a portable JSON preset into the current configuration."}</Text>
+            <TextInput multiline value={portableText} onChangeText={setPortableText} placeholder="Paste preset JSON" placeholderTextColor={theme.colors.foregroundMuted} style={{ ...text, minHeight: 140, padding: 8, borderWidth: 1, borderColor: theme.colors.border }} />
+            {button("Import preset", () => { try { setDraft(portableTeamSchema.parse(JSON.parse(portableText)).nodes); setExchangeMode(null); } catch (error) { setPresetError(String(error)); } }, !portableText.trim())}
+          </> : <>
+            <Text style={muted}>Export the current configuration, including unsaved changes.</Text>
+            <TextInput multiline editable={false} value={JSON.stringify({ version: 1, nodes }, null, 2)} style={{ ...text, minHeight: 140, padding: 8, borderWidth: 1, borderColor: theme.colors.border }} />
+            {button("Copy JSON", async () => { try { await copyText(JSON.stringify({ version: 1, nodes }, null, 2)); setExchangeMode(null); } catch (error) { setPresetError(String(error)); } }, !nodes.length)}
+          </>}
+        </Modal.Content>
+      </Modal>
+      <Modal title="Save preset" open={showSave} onOpenChange={open => { if (!save.isPending && !presetBusy && !deploy.isPending) setShowSave(open); }}>
+        <Modal.Content>
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+            {button(`${saveKind === "current" ? "✓ " : ""}Current configuration`, () => setSaveKind("current"), save.isPending || presetBusy)}
+            {button(`${saveKind === "named" ? "✓ " : ""}Named preset`, () => setSaveKind("named"), save.isPending || presetBusy)}
+          </View>
+          <Text style={muted}>{saveKind === "current" ? "Keep these settings as the active configuration." : "Save a reusable copy for later loading."}</Text>
+          <Text style={text}>Save to</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+            {button(`${saveToProject ? "✓ " : ""}Project preset`, () => setSaveToProject(true), !cwd || save.isPending || presetBusy)}
+            {button(`${!saveToProject ? "✓ " : ""}User preset`, () => setSaveToProject(false), save.isPending || presetBusy)}
+          </View>
+          <Text style={muted}>{saveKind === "named" ? (saveToProject ? "Available in this project." : "Available across projects.") : saveToProject ? "Only this project uses this configuration." : "Updates the shared default configuration for projects without an override."}</Text>
+          {saveKind === "current" ? <>
+          {accessUpdates.length ? <Text style={muted}>Role access will be applied automatically to: {accessUpdates.map(node => node.role).join(", ")}. Existing OpenCode models are retained through the dedicated provider.</Text> : null}
+          {incompatibleAccess.map(node => <View key={node.role}>
+            <Text style={{ color: theme.colors.statusWarning }}>{node.role} requires a supported harness.</Text>
+            {button(`Choose model for ${node.role}`, () => { setShowSave(false); setEditorDraft(draft); setEditing(node.role); setFilter(""); })}
+          </View>)}
+          </> : <TextInput value={presetName} onChangeText={setPresetName} placeholder="Preset name (e.g. engineering)" placeholderTextColor={theme.colors.foregroundMuted} style={{ ...text, padding: 8, borderWidth: 1, borderColor: theme.colors.border }} />}
+          {save.error || presetError ? <Text style={{ color: theme.colors.statusDanger }}>{presetError || String(save.error)}</Text> : null}
+          {button(save.isPending || presetBusy ? "Saving…" : "Save", async () => {
+            if (saveKind === "current") { save.mutate(saveToProject); return; }
+            setPresetBusy(true);
+            setPresetError("");
+            try {
+              await rpcPresetSave({ name: presetName, team: { version: 1, nodes }, cwd: saveToProject ? cwd! : undefined });
+              await cache.invalidateQueries({ queryKey: ["ramblings-presets", props.host.id] });
+              setPresetName("");
+              setShowSave(false);
+            } catch (error) { setPresetError(String(error)); }
+            finally { setPresetBusy(false); }
+          }, (saveKind === "named" ? !presetNameSchema.safeParse(presetName).success : !!incompatibleAccess.length) || presetBusy || save.isPending || deploy.isPending || (saveToProject && !cwd))}
+          {button("Cancel", () => setShowSave(false), save.isPending || presetBusy || deploy.isPending)}
+        </Modal.Content>
+      </Modal>
+      <Modal title="Instruction preview" open={!!preview} onOpenChange={open => { if (!open) setPreview(""); }}>
+        <Modal.Content>
+          <Text selectable style={muted}>{preview}</Text>
+          {button("Close preview", () => setPreview(""))}
+        </Modal.Content>
+      </Modal>
+      <Modal title={workEditor?.operation === "propose_mission" ? "Edit Mission proposal" : "Edit pending task"} open={!!workEditor} onOpenChange={open => { if (!open && !editWork.isPending) setWorkEditor(null); }}>
+        <Modal.Content>
+          <Text style={muted}>Work revision {workEditor?.revision}. Changes require an exact revision match.</Text>
+          {workEditor ? <WorkEditorFields editor={workEditor} theme={theme} disabled={editWork.isPending}
+            onChange={editor => setWorkEditor(current => current ? { ...editor, workId: current.workId, revision: current.revision } : null)} /> : null}
+          {workEditorError ? <Text style={{ color: theme.colors.statusDanger }}>{workEditorError}</Text> : null}
+          {button(editWork.isPending ? "Saving…" : "Save", () => editWork.mutate(), editWork.isPending)}
+          {button("Cancel", () => setWorkEditor(null), editWork.isPending)}
+        </Modal.Content>
+      </Modal>
+    </View>
+  );
+}

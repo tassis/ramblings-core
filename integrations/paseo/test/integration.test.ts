@@ -1,0 +1,744 @@
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import contribute from "../index.server";
+import { draftWork, draftingTool } from "../server/drafting";
+import { createCollaborationTool, createCollaboratorFollowupTool } from "../server/collaboration";
+import {
+  instructions,
+  listWork,
+  readTeam,
+  roleNode,
+  saveTeam,
+  listPresets,
+  readPreset,
+  savePreset,
+  readProjectTeam,
+  saveProjectTeam,
+  listProjectTeams,
+  normalizeRoleAccessChanges,
+  core,
+} from "../server/core";
+import {
+  roleKey,
+  roleConfigKey,
+  workKey,
+  projectTeamKey,
+  missionRunKey,
+  missionControlRpc,
+  missionConfirmRpc,
+  missionHandoffRpc,
+  deployPresetRpc,
+  deployedRolesKey,
+  retiredExecutionKey,
+  primaryDisabledTools,
+  saveTeamRpc,
+  projectTeamSaveRpc,
+  executionAgentKey,
+  workBindRpc,
+  type MissionRun,
+} from "../shared/contract";
+
+const root = mkdtempSync(join(tmpdir(), "ramblings-paseo-test-"));
+const project = join(root, "project");
+const binary = join(root, "ramblings");
+const envKeys = [
+  "RAMBLINGS_BIN",
+  "XDG_CONFIG_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CACHE_HOME",
+] as const;
+const original = Object.fromEntries(
+  envKeys.map((key) => [key, process.env[key]]),
+);
+let workId: string;
+
+before(() => {
+  mkdirSync(project);
+  execFileSync("go", ["build", "-o", binary, "./cmd/ramblings"], {
+    cwd: resolve(import.meta.dirname, "../../.."),
+  });
+  Object.assign(process.env, {
+    RAMBLINGS_BIN: binary,
+    XDG_CONFIG_HOME: join(root, "config"),
+    XDG_STATE_HOME: join(root, "state"),
+    XDG_CACHE_HOME: join(root, "cache"),
+  });
+  workId = JSON.parse(
+    execFileSync(
+      binary,
+      ["work", "create", "Probe", "--project", project, "--json"],
+      { encoding: "utf8" },
+    ),
+  ).id;
+});
+
+test("Mission continuation requests another turn only for the active run", async () => {
+  const item = core(["work", "create", "Continuation", "--project", project], project) as { id: string };
+  core(["mission", "propose", item.id, JSON.stringify({
+    objective: "Verify a fixture", acceptance: [{ id: "A1", text: "Verified" }],
+  }), "--revision", "1", "--project", project], project);
+  core(["mission", "confirm", item.id, "--revision", "2", "--project", project], project);
+  const metadata: Record<string, unknown> = { [roleKey]: "orchestrator", [workKey]: item.id };
+  const agent = { id: "agent", cwd: project, status: "idle", pendingPermissions: [], metadata };
+  const messages: string[] = [];
+  const queued: { id: string }[] = [];
+  const withdrawn: string[] = [];
+  let withdrawRace = false;
+  let withdrawFailure = false;
+  let sendFailure = false;
+  let metadataFailure = false;
+  const handle = {
+    refresh: async () => ({ agent }),
+    setMetadata: async (patch: Record<string, unknown>) => {
+      if (metadataFailure) throw new Error("Native metadata unavailable");
+      Object.assign(metadata, patch);
+    },
+    queue: {
+      list: async () => ({ held: false, items: queued }),
+      withdraw: async (id: string) => {
+        if (withdrawFailure) throw new Error("Native queue unavailable");
+        withdrawn.push(id);
+        queued.splice(queued.findIndex(item => item.id === id), 1);
+        if (withdrawRace) throw new Error("Message already left queue");
+      },
+    },
+    send: async (text: string) => {
+      messages.push(text);
+      if (sendFailure) {
+        metadataFailure = true;
+        throw new Error("Ambiguous native send");
+      }
+    },
+  };
+  const context = { paseo: { agents: { ref: () => handle } } };
+  const hooks = new Map<string, (payload: any, context: any) => Promise<any>>();
+  let control!: (payload: any, context: any) => Promise<MissionRun>;
+  let confirm!: (payload: any, context: any) => Promise<number>;
+  let bind!: (payload: any, context: any) => Promise<boolean>;
+  const cleanup = contribute({
+    handle(contract: unknown, handler: typeof control) {
+      if (contract === missionControlRpc) control = handler;
+      if (contract === missionConfirmRpc) confirm = handler as unknown as typeof confirm;
+      if (contract === workBindRpc) bind = handler as unknown as typeof bind;
+    },
+    addHook(name: string, handler: typeof control) { hooks.set(name, handler); },
+  } as unknown as PluginServerContext);
+  try {
+    Object.assign(agent, { provider: "opencode", model: "wrong" });
+    metadata[roleConfigKey] = { role: "orchestrator", provider: "opencode", model: "expected", skills: [] };
+    await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id }, context), /provider\/model/);
+    Object.assign(agent, { model: "expected" });
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    await assert.rejects(bind({ agentId: agent.id, workId: null }, context), /Pause execution/);
+    assert.equal(messages.length, 1);
+    const after = hooks.get("agent.turn.after")!;
+    const beforeTurn = hooks.get("agent.turn.before")!;
+    const finish = async (event: any) => {
+      await beforeTurn(event, context);
+      await after(event, context);
+    };
+    const turn = { agent, turnId: "turn-1", outcome: { kind: "completed" } };
+    await finish(turn);
+    assert.equal(messages.length, 2);
+    await after(turn, context);
+    assert.equal(messages.length, 2);
+    await finish({ ...turn, turnId: "turn-2" });
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
+    assert.equal(messages.length, 2);
+    const restarted = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    await after({ ...turn, turnId: "turn-2" }, context);
+    assert.equal(messages.length, 3);
+    assert.equal((metadata[missionRunKey] as MissionRun).id, restarted.id);
+    queued.push({ id: restarted.continuationMessageId! }, { id: "human-message" });
+    await control({ agentId: agent.id, action: "cancel" }, context);
+    assert.deepEqual(withdrawn, [restarted.continuationMessageId]);
+    assert.deepEqual(queued, [{ id: "human-message" }]);
+    queued.length = 0;
+    await after({ ...turn, turnId: "turn-3" }, context);
+    assert.equal(messages.length, 3);
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "cancelled");
+    await assert.rejects(control({ agentId: agent.id, action: "pause" }, context), /No unfinished/);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    const proposal = core(["mission", "propose", item.id, JSON.stringify({
+      objective: "Verify revised fixture", acceptance: [{ id: "A2", text: "Reverified" }],
+    }), "--revision", "3", "--project", project], project) as { revision: number };
+    await assert.rejects(confirm({ agentId: agent.id, workId: item.id, revision: proposal.revision }, context), /Pause execution/);
+    await finish({ ...turn, turnId: "turn-4" });
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /awaits confirmation/);
+    await assert.rejects(confirm({ agentId: agent.id, workId: item.id, revision: 3 }, context));
+    assert.equal(await confirm({ agentId: agent.id, workId: item.id, revision: proposal.revision }, context), 5);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    await hooks.get("agent.close.after")!({ agent }, context);
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /session closed/);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    await finish({ ...turn, turnId: "turn-5", outcome: { kind: "failed", error: { message: "fixture failure" } } });
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /fixture failure/);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    const active = metadata[missionRunKey] as MissionRun;
+    const beforeDuplicate = messages.length;
+    metadata[missionRunKey] = { ...active, handledTurnIds: ["old-turn", "new-turn"], lastTurnId: "new-turn" };
+    await after({ ...turn, turnId: "old-turn" }, context);
+    assert.equal(messages.length, beforeDuplicate);
+    Object.assign(agent, { pendingPermissions: [{ id: "permission" }] });
+    await finish({ ...turn, turnId: "permission-turn" });
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /Permission decision required/);
+    await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id }, context), /idle/);
+    Object.assign(agent, { pendingPermissions: [] });
+    const live = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    Object.assign(agent, { status: "running" });
+    await assert.rejects(control({ agentId: agent.id, action: "recover", runId: live.id }, context), /native agent stops/);
+    Object.assign(agent, { status: "idle" });
+    await assert.rejects(control({ agentId: agent.id, action: "pause", runId: "stale-run" }, context), /execution changed/);
+    metadata[missionRunKey] = { ...live, runtimeId: "previous-runtime" };
+    queued.push({ id: live.continuationMessageId! }, { id: "human-prompt" });
+    const recovered = await control({ agentId: agent.id, action: "recover", runId: live.id }, context);
+    assert.equal(recovered.status, "paused");
+    assert.deepEqual(queued, [{ id: "human-prompt" }]);
+    queued.length = 0;
+    const racing = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    queued.push({ id: racing.continuationMessageId! }, { id: "human-prompt" });
+    withdrawRace = true;
+    assert.equal((await control({ agentId: agent.id, action: "cancel", runId: racing.id }, context)).status, "cancelled");
+    assert.deepEqual(queued, [{ id: "human-prompt" }]);
+    queued.length = 0;
+    const interrupted = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    queued.push({ id: interrupted.continuationMessageId! });
+    withdrawFailure = true;
+    const failedCleanup = await control({ agentId: agent.id, action: "cancel", runId: interrupted.id }, context);
+    assert.equal(failedCleanup.cleanupPending, true);
+    await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id }, context), /cleanup/);
+    withdrawFailure = false;
+    withdrawRace = false;
+    assert.equal((await control({ agentId: agent.id, action: "cleanup", runId: interrupted.id }, context)).cleanupPending, false);
+    const stranded = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    queued.push({ id: "human-prompt" });
+    await finish({ ...turn, turnId: "queued-user-turn" });
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
+    assert.equal((metadata[missionRunKey] as MissionRun).id, stranded.id);
+    assert.deepEqual(queued, [{ id: "human-prompt" }]);
+    queued.length = 0;
+    const ambiguous = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    // Advance Core so the next boundary attempts a fresh dispatch.
+    core(["checklist", "add", item.id, '{"id":"T","title":"Fixture","status":"completed","evidence":"checked"}', "--revision", "5", "--project", project], project);
+    sendFailure = true;
+    await assert.rejects(finish({ ...turn, turnId: "ambiguous-send" }), /metadata unavailable/);
+    const persisted = metadata[missionRunKey] as MissionRun;
+    assert.notEqual(persisted.continuationMessageId, ambiguous.continuationMessageId);
+    assert.equal(persisted.status, "running");
+    sendFailure = false;
+    metadataFailure = false;
+    await control({ agentId: agent.id, action: "recover", runId: persisted.id }, context);
+    const finalRun = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    core(["acceptance", "record", item.id, "A2", "fixture verified", "--revision", "6", "--project", project], project);
+    core(["work", "complete", item.id, "--revision", "7", "--project", project], project);
+    metadata[missionRunKey] = { ...finalRun, runtimeId: "previous-runtime" };
+    const completed = await control({ agentId: agent.id, action: "recover", runId: finalRun.id }, context);
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.revision, 8);
+  } finally {
+    await cleanup?.();
+  }
+});
+after(() => {
+  for (const key of envKeys) {
+    if (original[key] === undefined) delete process.env[key];
+    else process.env[key] = original[key];
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("team and state use external Core directories", () => {
+  assert.equal(readTeam()[0].role, "orchestrator");
+  const nodes = [
+    {
+      role: "conductor",
+      provider: "opencode",
+      model: "test-model",
+      skills: ["brainstorming"],
+    },
+  ];
+  assert.deepEqual(saveTeam(nodes), nodes);
+  assert.deepEqual(readTeam(), nodes);
+  assert.ok(listWork(project).some(item => item.id === workId));
+  const text = instructions(roleNode("conductor"), project, workId);
+  assert.match(text, /# Conductor/);
+  assert.match(text, /brainstorming\/SKILL.md/);
+  assert.match(text, /brief-writing\/SKILL.md/);
+  const leadInstructions = instructions({ role: "orchestrator", provider: "opencode", model: "test-model", skills: [] }, project);
+  assert.match(leadInstructions, /delegation\/SKILL.md/);
+  const librarianInstructions = instructions({ role: "librarian", provider: "opencode", model: "test-model", skills: ["implementation"] }, project);
+  assert.doesNotMatch(librarianInstructions, /implementation\/SKILL.md/);
+  assert.ok(text.includes(workId));
+  assert.throws(
+    () => saveTeam([{ ...nodes[0], provider: "custom-acp" }]),
+    /Unsupported provider/,
+  );
+});
+
+test("open hooks activate only explicit role metadata", async () => {
+  const hooks = new Map<string, (payload: any, context?: any) => Promise<any>>();
+  const server = {
+    handle() {},
+    addHook(name: string, fn: (payload: any, context?: any) => Promise<any>) {
+      hooks.set(name, fn);
+    },
+  } as unknown as PluginServerContext;
+  contribute(server);
+  const open = hooks.get("agent.open.before")!;
+  const create = hooks.get("agent.create.before")!;
+  const request = {
+    provider: "opencode",
+    cwd: project,
+    purpose: "interactive",
+    metadata: {},
+    env: {},
+    appendSystemPrompt: ["existing"],
+    tools: [],
+  };
+  assert.equal(await open({ request }), undefined);
+  const selected = {
+    ...request,
+    metadata: { [roleKey]: "conductor", [workKey]: workId },
+  };
+  const result = await open({ request: selected });
+  assert.equal(result.env.RAMBLINGS_OWNER, "paseo");
+  assert.equal(result.appendSystemPrompt[0], "existing");
+  assert.ok(result.appendSystemPrompt[1].includes(workId));
+  assert.equal(result.tools[0].name, "ramblings_draft_work");
+  assert.equal(
+    await open({ request: { ...selected, purpose: "history" } }),
+    undefined,
+  );
+  const primaryContext = { paseo: {
+    config: { get: async () => ({ config: { providers: { "ramblings-opencode-primary": { extends: "opencode", paseoTools: { disabledTools: primaryDisabledTools } } } } }) },
+    providers: { snapshot: async () => ({ entries: [{ provider: "ramblings-opencode-primary", status: "ready", enabled: true }] }) },
+  } };
+  await assert.rejects(create({ request: {
+    metadata: selected.metadata, config: { cwd: project, provider: "opencode", model: "user-selected-model" },
+  } }), /managed OpenCode Primary/);
+  const freelySelected = await create({
+      request: {
+        metadata: selected.metadata,
+        config: { cwd: project, provider: "ramblings-opencode-primary", model: "user-selected-model", modeId: "build" },
+      },
+    }, primaryContext);
+  assert.equal(freelySelected.metadata[roleConfigKey].model, "user-selected-model");
+  assert.equal(freelySelected.config.modeId, "plan");
+  assert.equal(freelySelected.config.providerOptions.permission.edit, "deny");
+  assert.equal(freelySelected.config.providerOptions.permission.bash, "deny");
+  const managed = await open({ request: { ...selected, provider: "ramblings-opencode-primary", reason: "create", metadata: freelySelected.metadata } }, primaryContext);
+  assert.ok(managed.tools.some((tool: any) => tool.name === "ramblings_draft_work"));
+  assert.ok(managed.tools.some((tool: any) => tool.name === "ramblings_create_collaborator"));
+  const originalTeam = readTeam();
+  saveTeam([{ role: "orchestrator", provider: "opencode", model: "fixed-model", skills: [] }]);
+  try {
+    await assert.rejects(create({ request: {
+      metadata: { [roleKey]: "orchestrator" },
+      config: { provider: "opencode", model: "wrong" },
+    } }), /configured Ramblings provider/);
+  } finally {
+    saveTeam(originalTeam);
+  }
+  const created = await create({
+    request: {
+      metadata: selected.metadata,
+      config: { provider: "omp", model: "test-model" },
+    },
+  });
+  assert.equal(created.metadata[roleConfigKey].model, "test-model");
+  saveTeam([]);
+  try {
+    const reopened = await open({
+      request: { ...selected, provider: "omp", metadata: created.metadata },
+    });
+    assert.match(reopened.appendSystemPrompt[1], /# Conductor/);
+  } finally {
+    saveTeam([created.metadata[roleConfigKey]]);
+  }
+});
+
+test("discussion work tool handles draft artifacts without shell or execution authority", async () => {
+  const created = draftWork(
+    { operation: "create", title: "-- literal title" },
+    project,
+  ) as { id: string; revision: number };
+  const markdown = "-- example\n# Discussion";
+  assert.equal(
+    draftWork(
+      { operation: "write_document", id: created.id, kind: "brief", markdown },
+      project,
+    ),
+    markdown,
+  );
+  assert.equal(
+    draftWork(
+      { operation: "read_document", id: created.id, kind: "brief" },
+      project,
+    ),
+    markdown,
+  );
+  const proposed = draftWork(
+    {
+      operation: "propose_mission",
+      id: created.id,
+      revision: created.revision,
+      objective: {
+        objective: "Draft a design",
+        acceptance: [{ id: "A1", text: "Review the design" }],
+      },
+    },
+    project,
+  ) as { mission: { proposal: unknown; confirmed?: unknown } };
+  assert.ok(proposed.mission.proposal);
+  assert.equal(proposed.mission.confirmed, undefined);
+  const added = draftWork({ operation: "add_task", id: created.id, revision: 2, task: { id: "T1", title: "Initial task" } }, project) as { revision: number };
+  const edited = draftWork({ operation: "edit_task", id: created.id, revision: added.revision, task: { id: "T1", title: "Revised task" } }, project) as { revision: number };
+  assert.throws(() => draftWork({ operation: "remove_task", id: created.id, revision: added.revision, taskId: "T1" }, project), /revision changed/);
+  const working = core(["checklist", "update", created.id, '{"id":"T1","title":"Revised task","status":"working"}', "--revision", String(edited.revision), "--project", project], project) as { revision: number };
+  assert.throws(() => draftWork({ operation: "remove_task", id: created.id, revision: working.revision, taskId: "T1" }, project), /only edit or remove pending/);
+  assert.equal(
+    draftingTool.input.safeParse({
+      action: { operation: "confirm", id: created.id },
+    }).success,
+    false,
+  );
+  const denied = await draftingTool.execute(
+    { action: { operation: "show", id: created.id } },
+    {
+      agent: { metadata: { [roleKey]: "orchestrator" }, cwd: project },
+    } as unknown as Parameters<typeof draftingTool.execute>[1],
+  );
+  assert.equal(denied.isError, true);
+});
+
+test("named presets are portable copies and never overwrite existing presets", () => {
+  const team = { version: 1 as const, nodes: readTeam() };
+  assert.deepEqual(listPresets(), []);
+  assert.deepEqual(savePreset("engineering", team), team);
+  assert.deepEqual(listPresets(), ["engineering"]);
+  assert.deepEqual(readPreset("engineering"), team);
+  const projectPreset = { version: 1 as const, nodes: [] };
+  assert.deepEqual(savePreset("engineering", projectPreset, project), projectPreset);
+  assert.deepEqual(listPresets(project), ["engineering"]);
+  assert.deepEqual(readPreset("engineering", project), projectPreset);
+  assert.deepEqual(readPreset("engineering"), team);
+  assert.throws(
+    () => savePreset("engineering", { version: 1, nodes: [] }),
+    /EEXIST/,
+  );
+  assert.throws(() => readPreset("../outside"));
+  assert.deepEqual(readTeam(), team.nodes);
+  assert.deepEqual(readPreset("engineering"), team);
+});
+
+test("built-in role access is fixed on edited or new entries while legacy and custom entries are preserved", () => {
+  const legacy = { role: "librarian", provider: "opencode", model: "vendor/model", skills: [], permissionPolicy: "native" as const };
+  assert.deepEqual(normalizeRoleAccessChanges([legacy], [legacy]), [legacy]);
+  assert.deepEqual(normalizeRoleAccessChanges([{ ...legacy, model: "another/model" }], [legacy]), [
+    { ...legacy, model: "another/model", permissionPolicy: "known-tool-read-only", modeId: "plan" },
+  ]);
+  assert.deepEqual(normalizeRoleAccessChanges([legacy], []), [
+    { ...legacy, permissionPolicy: "known-tool-read-only", modeId: "plan" },
+  ]);
+  const implementer = { role: "implementer", provider: "opencode", model: "vendor/model", skills: [] };
+  assert.deepEqual(normalizeRoleAccessChanges([implementer], [implementer]), [
+    { ...implementer, permissionPolicy: "known-tool-workspace-write", modeId: "build" },
+  ]);
+  const custom = { ...legacy, role: "custom-reference" };
+  assert.deepEqual(normalizeRoleAccessChanges([custom], []), [custom]);
+});
+
+test("both save destinations normalize new librarian access and retain the selected OpenCode model", async () => {
+  const original = readTeam();
+  const other = join(root, "role-access-save");
+  mkdirSync(other);
+  const handlers = new Map<unknown, (input: any, context: any) => Promise<any>>();
+  const cleanup = contribute({
+    handle(contract: unknown, handler: (input: any, context: any) => Promise<any>) { handlers.set(contract, handler); },
+    addHook() {},
+  } as unknown as PluginServerContext);
+  const profiles: Record<string, unknown> = {};
+  const context = { paseo: {
+    config: { get: async () => ({ config: { providers: profiles } }), patch: async (patch: any) => Object.assign(profiles, patch.providers) },
+    providers: { snapshot: async () => ({ entries: [{ provider: "opencode", enabled: true, status: "ready" }] }) },
+  } };
+  const node = { role: "librarian", provider: "opencode", model: "vendor/model", skills: [], permissionPolicy: "native" as const };
+  const expected = { ...node, provider: "ramblings-opencode-worker", permissionPolicy: "known-tool-read-only", modeId: "plan" };
+  try {
+    const implementer = { role: "implementer", provider: "opencode", model: "vendor/model", skills: [] };
+    saveProjectTeam(other, [implementer]);
+    assert.deepEqual(await handlers.get(projectTeamSaveRpc)!({ cwd: other, nodes: [implementer] }, context), [
+      { ...implementer, provider: "ramblings-opencode-worker", permissionPolicy: "known-tool-workspace-write", modeId: "build" },
+    ]);
+    assert.deepEqual(await handlers.get(projectTeamSaveRpc)!({ cwd: other, nodes: [node] }, context), [expected]);
+    assert.deepEqual(readProjectTeam(other).nodes, [expected]);
+    assert.deepEqual(await handlers.get(saveTeamRpc)!({ nodes: [node] }, context), [expected]);
+    assert.deepEqual(readTeam(), [expected]);
+  } finally {
+    saveTeam(original);
+    await cleanup?.();
+  }
+});
+
+test("project teams remain isolated and cannot activate in another project", async () => {
+  const other = join(root, "other");
+  mkdirSync(other);
+  const user = readTeam();
+  const nodes = user.map((node) => ({ ...node, model: "project-model" }));
+  assert.equal(readProjectTeam(project).overridden, false);
+  saveProjectTeam(project, nodes);
+  const saved = readProjectTeam(project);
+  assert.deepEqual(saved.nodes, nodes);
+  assert.equal(saved.overridden, true);
+  assert.deepEqual(readProjectTeam(other).nodes, user);
+  assert.deepEqual(readTeam(), user);
+  assert.equal(listProjectTeams()[0].id, saved.id);
+  const hooks = new Map<string, (payload: any) => Promise<any>>();
+  contribute({
+    handle() {},
+    addHook(name: string, fn: (payload: any) => Promise<any>) {
+      hooks.set(name, fn);
+    },
+  } as unknown as PluginServerContext);
+  const create = hooks.get("agent.create.before")!;
+  const request = {
+    metadata: { [roleKey]: "conductor", [projectTeamKey]: saved.id },
+    config: { cwd: project, provider: "omp", model: "project-model" },
+  };
+  const created = await create({ request });
+  assert.equal(created.metadata[roleConfigKey].model, "project-model");
+  await assert.rejects(
+    create({
+      request: { ...request, config: { ...request.config, cwd: other } },
+    }),
+    /different project/,
+  );
+});
+
+test("configured collaboration uses native parent, exact role binding and selected project team", async () => {
+  const nodes = [
+    { role: "explorer", provider: "opencode", model: "vendor/model", permissionPolicy: "native" as const, skills: ["verification"] },
+    { role: "implementer", provider: "opencode", model: "vendor/model", permissionPolicy: "native" as const, skills: ["implementation"] },
+    { role: "librarian", provider: "opencode", model: "vendor/reference", permissionPolicy: "native" as const, skills: ["verification"] },
+  ];
+  saveProjectTeam(project, nodes);
+  const selected = readProjectTeam(project);
+  const collaborationTool = createCollaborationTool(nodes);
+  const metadata: Record<string, unknown> = { [roleKey]: "orchestrator", [projectTeamKey]: selected.id };
+  const parent = { refresh: async () => ({ agent: { cwd: project, metadata } }) };
+  const calls: unknown[] = [];
+  const context = {
+    agent: { id: "parent" },
+    paseo: { agents: {
+      ref: () => parent,
+      create: async (input: unknown) => { calls.push(input); return { id: "child" }; },
+    } },
+  } as unknown as Parameters<typeof collaborationTool.execute>[1];
+  const result = await collaborationTool.execute({ role: "explorer", title: "Inspect fixture", assignment: "Review arithmetic" }, context);
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(calls, [{
+    parent, cwd: project, title: "Inspect fixture",
+    config: { provider: "opencode/vendor/model" },
+    metadata: { [roleKey]: "explorer", [roleConfigKey]: nodes[0], [projectTeamKey]: selected.id },
+    prompt: "Review arithmetic",
+  }]);
+  const denied = await collaborationTool.execute({ role: "orchestrator", title: "Nested", assignment: "Review" }, context);
+  assert.equal(denied.isError, true);
+  metadata[roleKey] = "conductor";
+  const advisory = await collaborationTool.execute({ role: "explorer", title: "Advice", assignment: "Read and summarize" }, context);
+  assert.equal(advisory.isError, undefined);
+  const reference = await collaborationTool.execute({ role: "librarian", title: "References", assignment: "Review documentation" }, context);
+  assert.equal(reference.isError, undefined);
+  assert.deepEqual(calls[2], {
+    parent, cwd: project, title: "References", config: { provider: "opencode/vendor/reference" },
+    metadata: { [roleKey]: "librarian", [roleConfigKey]: nodes[2], [projectTeamKey]: selected.id },
+    prompt: "Review documentation",
+  });
+  const implementation = await collaborationTool.execute({ role: "implementer", title: "Implement", assignment: "Change code" }, context);
+  assert.match(implementation.text!, /only consult/);
+  metadata[roleKey] = "orchestrator";
+  saveProjectTeam(project, [{ ...nodes[0], skills: [] }]);
+  const changed = await collaborationTool.execute({ role: "explorer", title: "Changed", assignment: "Review" }, context);
+  assert.match(changed.text!, /configuration changed/);
+  metadata[roleKey] = "explorer";
+  assert.equal((await collaborationTool.execute({ role: "explorer", title: "Nested", assignment: "Review" }, context)).isError, true);
+  assert.equal(calls.length, 3);
+});
+
+test("follow-up only reaches the caller's configured idle collaborator", async () => {
+  const node = { role: "librarian", provider: "opencode", model: "vendor/model", skills: [], permissionPolicy: "native" as const };
+  saveProjectTeam(project, [node]);
+  const team = readProjectTeam(project);
+  const parent = { id: "parent", cwd: project, workspaceId: "discussion", metadata: { [roleKey]: "conductor", [projectTeamKey]: team.id } };
+  const child = { id: "child", cwd: project, workspaceId: "discussion", labels: { "paseo.parent-agent-id": "parent" },
+    metadata: { [roleKey]: "librarian", [roleConfigKey]: team.nodes[0], [projectTeamKey]: team.id }, status: "idle", pendingPermissions: [] };
+  const messages: string[] = [];
+  const handles = {
+    parent: { refresh: async () => ({ agent: parent }) },
+    child: { refresh: async () => ({ agent: child }), queue: { list: async () => ({ held: false, items: [] }) }, send: async (text: string) => { messages.push(text); } },
+  };
+  const tool = createCollaboratorFollowupTool(team.nodes);
+  const context = { agent: { id: parent.id }, paseo: { agents: { ref: (id: keyof typeof handles) => handles[id] } } } as unknown as Parameters<typeof tool.execute>[1];
+  const input = { agentId: "child", assignment: "Review the documented API" };
+  assert.equal((await tool.execute(input, context)).isError, undefined);
+  child.labels["paseo.parent-agent-id"] = "another-parent";
+  assert.equal((await tool.execute(input, context)).isError, true);
+  child.labels["paseo.parent-agent-id"] = parent.id;
+  child.status = "running";
+  assert.equal((await tool.execute(input, context)).isError, true);
+  assert.deepEqual(messages, [input.assignment]);
+});
+
+test("Conductor handoff requires the displayed confirmed revision and creates one native execution child", async () => {
+  const nodes = [{ role: "orchestrator", provider: "opencode", model: "vendor/model", skills: ["implementation"] }];
+  saveProjectTeam(project, nodes);
+  const team = readProjectTeam(project);
+  const item = core(["work", "create", "Handoff"], project) as { id: string };
+  core(["mission", "propose", item.id, '{"objective":"Verify","acceptance":[{"id":"A1","text":"Verified"}]}', "--revision", "1"], project);
+  const metadata: Record<string, unknown> = { [roleKey]: "conductor", [workKey]: item.id, [projectTeamKey]: team.id };
+  const parent = {
+    refresh: async () => ({ agent: { id: "parent", cwd: project, status: "idle", pendingPermissions: [], metadata } }),
+    queue: { list: async () => ({ held: false, items: [] }) },
+    setMetadata: async (patch: Record<string, unknown>) => Object.assign(metadata, patch),
+  };
+  const calls: any[] = [];
+  const workspaceCalls: unknown[] = [];
+  const child = { id: "child", refresh: async () => ({ agent: { metadata: calls[0]?.metadata } }) };
+  const context = { paseo: {
+    agents: { ref: (id: string) => id === "child" ? child : parent },
+    workspaces: { create: async (input: unknown) => {
+      workspaceCalls.push(input);
+      return { agents: { create: async (input: unknown) => { calls.push(input); return child; } } };
+    } },
+  } };
+  let handoff!: (input: any, context: any) => Promise<string>;
+  const cleanup = contribute({
+    handle(contract: unknown, handler: typeof handoff) { if (contract === missionHandoffRpc) handoff = handler; },
+    addHook() {},
+  } as unknown as PluginServerContext);
+  try {
+    await assert.rejects(handoff({ agentId: "parent", workId: item.id, revision: 2 }, context), /confirmed Mission/);
+    core(["mission", "confirm", item.id, "--revision", "2"], project);
+    await assert.rejects(handoff({ agentId: "parent", workId: item.id, revision: 2 }, context), /confirmed Mission/);
+    assert.equal(await handoff({ agentId: "parent", workId: item.id, revision: 3 }, context), "child");
+    assert.equal(metadata[executionAgentKey], "child");
+    assert.equal(await handoff({ agentId: "parent", workId: item.id, revision: 3 }, context), "child");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(workspaceCalls, [{
+      source: { kind: "directory", path: project },
+      callerAgentId: "parent",
+      title: "Implementation — Handoff",
+      idempotencyKey: `ramblings-implementation:parent:${item.id}`,
+    }]);
+    assert.equal(calls[0].parent, parent);
+    assert.equal(calls[0].metadata[roleKey], "orchestrator");
+    assert.equal(calls[0].metadata[workKey], item.id);
+    assert.equal(calls[0].metadata[missionRunKey].status, "running");
+    assert.equal(calls[0].clientMessageId, calls[0].metadata[missionRunKey].continuationMessageId);
+  } finally {
+    await cleanup?.();
+  }
+});
+
+test("Deploy creates idle native sessions once and handoff reuses the orchestrator", async () => {
+  const nodes = [
+    { role: "orchestrator", provider: "opencode", model: "vendor/model", skills: ["implementation"] },
+    { role: "librarian", provider: "opencode", model: "vendor/model", modeId: "plan", permissionPolicy: "native" as const, skills: ["verification"] },
+  ];
+  saveProjectTeam(project, nodes);
+  const team = readProjectTeam(project);
+  const item = core(["work", "create", "Deployment"], project) as { id: string };
+  core(["mission", "propose", item.id, '{"objective":"Review","acceptance":[{"id":"A1","text":"Verified"}]}', "--revision", "1"], project);
+  core(["mission", "confirm", item.id, "--revision", "2"], project);
+  const handles = new Map<string, any>();
+  const calls: any[] = [];
+  const messages: string[] = [];
+  function handle(id: string, workspaceId: string, metadata: Record<string, unknown>) {
+    const agent = { id, workspaceId, cwd: project, status: "idle", pendingPermissions: [], metadata, currentModeId: (metadata[roleConfigKey] as { modeId?: string } | undefined)?.modeId, archivedAt: null as string | null };
+    const result = {
+      id, refresh: async () => ({ agent }),
+      queue: { list: async () => ({ held: false, items: [] }) },
+      setMetadata: async (patch: Record<string, unknown>) => Object.assign(metadata, patch),
+      send: async (message: string) => { messages.push(message); },
+    };
+    handles.set(id, result);
+    return result;
+  }
+  const parent = handle("conductor", "discussion", { [roleKey]: "conductor", [workKey]: item.id, [projectTeamKey]: team.id });
+  let failCollaboratorCreation = false;
+  const createdByKey = new Map<string, any>();
+  const workspace = { refresh: async () => ({ id: "implementation" }), agents: { create: async (input: any) => {
+    if (createdByKey.has(input.idempotencyKey)) return createdByKey.get(input.idempotencyKey);
+    if (failCollaboratorCreation && input.metadata[roleKey] === "librarian") throw new Error("Simulated collaborator creation failure");
+    calls.push(input);
+    const created = handle(`child-${calls.length}`, "implementation", input.metadata);
+    createdByKey.set(input.idempotencyKey, created);
+    return created;
+  } } };
+  let workspaceCount = 0;
+  const workspaceKeys = new Set<string>();
+  const context = { paseo: {
+    agents: { ref: (id: string) => handles.get(id), list: async () => ({ entries: [], pageInfo: {} }) },
+    workspaces: { create: async (input: any) => { if (!workspaceKeys.has(input.idempotencyKey)) workspaceCount++; workspaceKeys.add(input.idempotencyKey); return workspace; }, ref: () => workspace },
+  } };
+  const handlers = new Map<unknown, (input: any, context: any) => Promise<string>>();
+  const cleanup = contribute({
+    handle(contract: unknown, handler: (input: any, context: any) => Promise<string>) { handlers.set(contract, handler); },
+    addHook() {},
+  } as unknown as PluginServerContext);
+  try {
+    const deploy = handlers.get(deployPresetRpc)!;
+    const handoff = handlers.get(missionHandoffRpc)!;
+    const blockedNodes = nodes.map(node => node.role === "librarian" ? { ...node, permissionPolicy: "isolated-read-only" as const } : node);
+    saveProjectTeam(project, blockedNodes);
+    await assert.rejects(deploy({ agentId: "conductor", nodes: readProjectTeam(project).nodes, project: true }, context), /dedicated custom provider/);
+    assert.equal(workspaceCount, 0);
+    assert.equal(calls.length, 0);
+    saveProjectTeam(project, nodes);
+    assert.equal(await deploy({ agentId: "conductor", nodes, project: true }, context), "child-1");
+    assert.equal(await deploy({ agentId: "conductor", nodes, project: true }, context), "child-1");
+    assert.equal(workspaceCount, 1);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].parent, parent);
+    assert.equal(calls[1].parent.id, "child-1");
+    assert.equal(calls[1].config.modeId, "plan");
+    assert.ok(calls.every(call => !call.prompt));
+    assert.equal(messages.length, 0);
+    assert.deepEqual((await handles.get("child-1").refresh()).agent.metadata[deployedRolesKey], { librarian: "child-2" });
+    assert.equal(await handoff({ agentId: "conductor", workId: item.id, revision: 3 }, context), "child-1");
+    assert.equal(calls.length, 2);
+    assert.equal(messages.length, 1);
+    const tool = createCollaborationTool(nodes);
+    const result = await tool.execute({ role: "librarian", title: "Reference", assignment: "Review the API documentation" }, { ...context, agent: { id: "child-1" } } as unknown as Parameters<typeof tool.execute>[1]);
+    assert.equal(result.isError, undefined);
+    assert.equal(messages.length, 2);
+    assert.equal(calls.length, 2);
+    await assert.rejects(deploy({ agentId: "conductor", nodes, project: true, replace: true, expectedAgentId: "child-1" }, context), /Pause the Mission/);
+    const old = handles.get("child-1");
+    const oldAgent = (await old.refresh()).agent;
+    await old.setMetadata({ [missionRunKey]: { ...oldAgent.metadata[missionRunKey], status: "paused", cleanupPending: false } });
+    failCollaboratorCreation = true;
+    await assert.rejects(deploy({ agentId: "conductor", nodes, project: true, replace: true, expectedAgentId: "child-1" }, context), /Simulated collaborator/);
+    assert.equal(oldAgent.metadata[retiredExecutionKey], undefined);
+    assert.equal((await parent.refresh()).agent.metadata[executionAgentKey], "child-1");
+    failCollaboratorCreation = false;
+    assert.equal(await deploy({ agentId: "conductor", nodes, project: true, replace: true, expectedAgentId: "child-1" }, context), "child-3");
+    assert.equal(oldAgent.metadata[retiredExecutionKey], true);
+    assert.equal(workspaceCount, 2);
+    assert.equal(messages.length, 2);
+    assert.equal(await handoff({ agentId: "conductor", workId: item.id, revision: 3 }, context), "child-3");
+    assert.equal(messages.length, 3);
+    const replacement = (await handles.get("child-3").refresh()).agent;
+    replacement.archivedAt = "archived";
+    assert.equal(await deploy({ agentId: "conductor", nodes, project: true }, context), "child-5");
+    assert.equal(workspaceCount, 3);
+    assert.equal(messages.length, 3);
+  } finally {
+    await cleanup?.();
+  }
+});

@@ -2,11 +2,31 @@
 
 Ramblings is a portable toolkit for agent roles, working methods, and objective-aligned work tracking.
 
-The standalone Go core will provide shared content and file-backed work items through a CLI. Harness-specific integrations own role activation, collaboration, model configuration, and permissions.
+The standalone Go core provides shared content and file-backed work items through a CLI. Harness-specific integrations own role activation, collaboration, model configuration, and permissions.
 
 The standalone Linux CLI and initial native role integrations are available on
-this rewrite branch. Paseo and macOS/Windows verification are subsequent work. The legacy OpenCode plugin
+this rewrite branch. Paseo provides an initial team and work-state interface.
+macOS/Windows verification is subsequent work. The legacy OpenCode plugin
 remains available on `main`.
+
+## Install from this checkout
+
+Build and install the standalone binary:
+
+```sh
+go install ./cmd/ramblings
+ramblings version
+```
+
+Ensure `GOBIN` (or `$(go env GOPATH)/bin` when unset) is on your PATH.
+The binary contains the default roles and skills and needs no source checkout.
+Install only the native integration you use, following its README below.
+The integrations can be packed using `npm pack` in their respective directories.
+Keep the complete integration package together when installing it locally.
+
+Existing legacy Ramblings records are not automatically migrated. Keep them
+as historical records and disable the legacy integration before activating
+the new role configuration.
 
 ## Development
 
@@ -78,5 +98,5 @@ See [CLI contract](docs/cli.md) and [storage semantics](docs/storage.md).
 For contributors, see [architecture](docs/architecture.md) and
 [development and maintenance policy](docs/policy.md).
 
-Initial integrations: [OpenCode](integrations/opencode/README.md) and
-[OMP](integrations/omp/README.md).
+Integrations: [OpenCode](integrations/opencode/README.md),
+[OMP](integrations/omp/README.md) and [Paseo](integrations/paseo/README.md).

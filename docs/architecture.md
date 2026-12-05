@@ -24,7 +24,8 @@ integrations/              Host-specific packages
 docs/                      Public contracts and maintenance guidance
 ```
 
-OpenCode and OMP have initial role/context integrations; Paseo is planned.
+OpenCode and OMP have native role/context integrations; Paseo provides an
+initial team editor, role activation and work-state panel.
 Create new integration directories when their first implementation is needed.
 Keep implementation, tests and host-specific presets together.
 

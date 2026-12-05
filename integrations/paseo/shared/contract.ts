@@ -1,0 +1,309 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const roleKey = "ramblings-paseo.role";
+export const workKey = "ramblings-paseo.work";
+export const roleConfigKey = "ramblings-paseo.role-config";
+export const projectTeamKey = "ramblings-paseo.project-team";
+export const missionRunKey = "ramblings-paseo.mission-run";
+export const executionAgentKey = "ramblings-paseo.execution-agent";
+export const deployedRolesKey = "ramblings-paseo.deployed-roles";
+export const retiredExecutionKey = "ramblings-paseo.retired-execution";
+export const missionRunSchema = z.object({
+  id: z.string(),
+  workId: z.string(),
+  status: z.enum(["running", "paused", "completed", "cancelled"]),
+  revision: z.number().int().positive(),
+  unchangedTurns: z.number().int().nonnegative(),
+  lastTurnId: z.string().optional(),
+  confirmedRevisions: z.number().int().positive().optional(),
+  continuationMessageId: z.string().optional(),
+  handledTurnIds: z.array(z.string()).optional(),
+  runtimeId: z.string().optional(),
+  cleanupPending: z.boolean().optional(),
+  activeTurnId: z.string().optional(),
+  reason: z.string().optional(),
+});
+export type MissionRun = z.infer<typeof missionRunSchema>;
+export const missionControlRpc = defineRpc({
+  name: "mission.control",
+  input: z.object({
+    agentId: z.string(),
+    action: z.enum(["start", "pause", "cancel", "recover", "cleanup"]),
+    workId: z.string().optional(),
+    runId: z.string().optional(),
+  }),
+  output: missionRunSchema,
+});
+export const workBindRpc = defineRpc({
+  name: "work.bind",
+  input: z.object({ agentId: z.string(), workId: z.string().nullable() }),
+  output: z.boolean(),
+});
+export const missionHandoffRpc = defineRpc({
+  name: "mission.handoff",
+  input: z.object({ agentId: z.string(), workId: z.string(), revision: z.number().int().positive() }),
+  output: z.string(),
+});
+export const missionConfirmRpc = defineRpc({
+  name: "mission.confirm",
+  input: z.object({
+    agentId: z.string(),
+    workId: z.string(),
+    revision: z.number().int().positive(),
+  }),
+  output: z.number().int().positive(),
+});
+// These providers use native/direct prompt delivery. ACP is not supported.
+export const supportedProviders = ["claude", "codex", "opencode", "pi", "omp"];
+export const permissionPolicySchema = z.enum(["native", "managed-orchestration", "approval-gated", "known-tool-read-only", "known-tool-workspace-write", "restricted-read-only", "restricted-workspace-write", "isolated-read-only", "isolated-workspace-write"]);
+export const primaryDisabledTools = [
+  "create_agent", "send_agent_prompt", "cancel_agent", "archive_agent", "kill_agent",
+  "update_agent", "set_agent_mode", "create_workspace", "update_workspace",
+  "rename_workspace", "archive_workspace", "start_workspace_script", "stop_workspace_script",
+  "create_terminal", "kill_terminal", "send_terminal_keys", "create_schedule",
+  "pause_schedule", "resume_schedule", "update_schedule", "run_schedule_once",
+  "delete_schedule", "create_heartbeat", "delete_heartbeat", "respond_to_permission",
+] as const;
+export const assetSchema = z.object({
+  id: z.string(),
+  description: z.string().optional(),
+});
+export const nodeSchema = z.object({
+  role: z.string().min(1),
+  provider: z.string(),
+  model: z.string(),
+  modeId: z.string().min(1).optional(),
+  permissionPolicy: permissionPolicySchema.optional(),
+  skills: z.array(z.string()),
+  prompt: z.string().max(20000).optional(),
+});
+export type RoleNode = z.infer<typeof nodeSchema>;
+export const builtInRoles = ["conductor", "orchestrator", "implementer", "explorer", "librarian", "reviewer", "oracle"] as const;
+export function isBuiltInRole(role: string) {
+  return builtInRoles.some(member => member === role);
+}
+export function builtInRoleHarnesses(role: string): readonly string[] {
+  return role === "orchestrator" || role === "conductor" ? supportedProviders : ["opencode"];
+}
+export function defaultRolePolicy(role: string): Pick<RoleNode, "permissionPolicy" | "modeId"> {
+  if (role === "orchestrator" || role === "conductor") return { permissionPolicy: "managed-orchestration", modeId: role === "conductor" ? "plan" : "build" };
+  if (role === "implementer") return { permissionPolicy: "known-tool-workspace-write", modeId: "build" };
+  return { permissionPolicy: "known-tool-read-only", modeId: "plan" };
+}
+
+export function changedBuiltInRoles(nodes: RoleNode[], previous: RoleNode[]) {
+  return nodes.filter(node => isBuiltInRole(node.role) &&
+    (!node.permissionPolicy && node.role !== "orchestrator" && node.role !== "conductor" ||
+      !previous.some(old => JSON.stringify(nodeSchema.parse(old)) === JSON.stringify(nodeSchema.parse(node)))));
+}
+
+export function roleCapabilities(node: RoleNode): Record<string, string> {
+  if (!node.permissionPolicy && node.role !== "orchestrator" && node.role !== "conductor")
+    return { Read: "Unconfigured", Edit: "Unconfigured", Execute: "Unconfigured", Delegate: "Unconfigured" };
+  switch (node.permissionPolicy) {
+    case "known-tool-read-only":
+      return { Read: "Allowed", Edit: "Native denied", Execute: "Native denied", Delegate: "Paseo denied" };
+    case "known-tool-workspace-write":
+      return { Read: "Allowed", Edit: "Allowed", Execute: "Ask", Delegate: "Paseo denied" };
+    case "restricted-read-only":
+      return { Read: "Allowed", Edit: "Denied", Execute: "Read-only sandbox", Delegate: "Denied" };
+    case "restricted-workspace-write":
+      return { Read: "Allowed", Edit: "Workspace", Execute: "Workspace sandbox", Delegate: "Denied" };
+    case "approval-gated":
+      return { Read: "Allowed", Edit: "Ask", Execute: "Ask", Delegate: "Provider-controlled" };
+    case "isolated-read-only":
+    case "isolated-workspace-write":
+      return { Read: "Host policy", Edit: node.permissionPolicy === "isolated-read-only" ? "Read-only host policy" : "Workspace host policy", Execute: "Host policy", Delegate: "Paseo disabled" };
+    case "managed-orchestration":
+      return { Read: "Provider", Edit: "Provider", Execute: "Provider", Delegate: "Configured roles" };
+    default:
+      return { Read: "Provider", Edit: "Provider", Execute: "Provider", Delegate: "Provider" };
+  }
+}
+export const teamSchema = z
+  .array(nodeSchema)
+  .refine(
+    (nodes) => new Set(nodes.map((n) => n.role)).size === nodes.length,
+    "Duplicate role",
+  );
+export const permissionCheckRpc = defineRpc({
+  name: "permission.check",
+  input: z.object({ cwd: z.string().min(1), node: nodeSchema }),
+  output: z.object({ status: z.enum(["native", "configured", "blocked"]), detail: z.string() }),
+});
+export const prepareRestrictedProviderRpc = defineRpc({
+  name: "permission.prepare-provider",
+  input: z.object({ provider: z.enum(["codex", "omp", "opencode"]).default("codex") }),
+  output: z.string(),
+});
+export const preparePrimaryProviderRpc = defineRpc({
+  name: "permission.prepare-primary-provider",
+  input: z.object({ provider: z.enum(["codex", "opencode", "omp", "pi", "claude"]) }),
+  output: z.string(),
+});
+export const deployPresetRpc = defineRpc({
+  name: "preset.deploy",
+  input: z.object({ agentId: z.string(), nodes: teamSchema, project: z.boolean(), replace: z.boolean().optional(), expectedAgentId: z.string().optional() }),
+  output: z.string(),
+});
+export const activatePresetRpc = defineRpc({
+  name: "preset.activate",
+  input: z.object({ agentId: z.string(), project: z.boolean() }),
+  output: z.boolean(),
+});
+export const presetNameSchema = z
+  .string()
+  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
+  .max(64);
+export const portableTeamSchema = z.object({
+  version: z.literal(1),
+  nodes: teamSchema,
+});
+export const presetListRpc = defineRpc({
+  name: "preset.list",
+  input: z.object({ cwd: z.string().min(1).optional() }),
+  output: z.array(presetNameSchema),
+});
+export const presetReadRpc = defineRpc({
+  name: "preset.read",
+  input: z.object({ name: presetNameSchema, cwd: z.string().min(1).optional() }),
+  output: portableTeamSchema,
+});
+export const presetSaveRpc = defineRpc({
+  name: "preset.save",
+  input: z.object({ name: presetNameSchema, team: portableTeamSchema, cwd: z.string().min(1).optional() }),
+  output: portableTeamSchema,
+});
+export const conductorSkills = ["brainstorming", "brief-writing", "planning", "objective-alignment"];
+const builtInRoleSkills: Record<string, string[]> = {
+  conductor: conductorSkills,
+  orchestrator: ["planning", "implementation", "delegation", "verification", "objective-alignment"],
+  implementer: ["implementation", "verification"],
+  explorer: [],
+  librarian: [],
+  reviewer: ["verification"],
+  oracle: ["planning", "objective-alignment"],
+};
+export function roleSkills(node: Pick<RoleNode, "role" | "skills">): string[] {
+  return isBuiltInRole(node.role) ? [...builtInRoleSkills[node.role]] : node.skills;
+}
+export const defaultTeam: RoleNode[] = builtInRoles
+  .filter(role => role !== "conductor")
+  .map(role => ({
+    role,
+    provider: "",
+    model: "",
+    ...defaultRolePolicy(role),
+    skills: roleSkills({ role, skills: [] }),
+  }));
+export const objectiveSchema = z.object({
+  objective: z.string(),
+  constraints: z.array(z.string()).optional(),
+  non_goals: z.array(z.string()).optional(),
+  decisions: z.array(z.string()).optional(),
+  acceptance: z.array(z.object({ id: z.string(), text: z.string() })),
+});
+export const pendingTaskSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().trim().min(1),
+  phase: z.string().optional(),
+  notes: z.string().optional(),
+  acceptance: z.array(z.string()).optional(),
+});
+export const draftEditRpc = defineRpc({
+  name: "work.draft-edit",
+  input: z.object({
+    agentId: z.string(),
+    workId: z.uuid(),
+    revision: z.number().int().positive(),
+    edit: z.discriminatedUnion("operation", [
+      z.object({ operation: z.literal("propose_mission"), objective: objectiveSchema }),
+      z.object({ operation: z.enum(["add_task", "edit_task"]), task: pendingTaskSchema }),
+      z.object({ operation: z.literal("remove_task"), taskId: z.string().min(1) }),
+    ]),
+  }),
+  output: z.number(),
+});
+export const workSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  status: z.string(),
+  revision: z.number(),
+  mission: z
+    .object({
+      confirmed: z
+        .array(
+          objectiveSchema,
+        )
+        .optional(),
+      proposal: objectiveSchema.optional(),
+      evidence: z.record(z.string(), z.string()).optional(),
+    })
+    .optional(),
+  checklist: z
+    .array(
+      z.object({
+        id: z.string(),
+        title: z.string(),
+        status: z.string(),
+        evidence: z.string().optional(),
+        blocker: z.string().optional(),
+        phase: z.string().optional(),
+        notes: z.string().optional(),
+        acceptance: z.array(z.string()).optional(),
+      }),
+    )
+    .optional(),
+});
+export const teamRpc = defineRpc({
+  name: "team.read",
+  input: z.object({}),
+  output: z.object({
+    nodes: teamSchema,
+    source: z.enum(["user", "builtin"]),
+    roles: z.array(assetSchema),
+    skills: z.array(assetSchema),
+  }),
+});
+export const projectTeamRpc = defineRpc({
+  name: "team.project.read",
+  input: z.object({ cwd: z.string() }),
+  output: z.object({
+    id: z.string(),
+    nodes: teamSchema,
+    overridden: z.boolean(),
+  }),
+});
+export const projectTeamSaveRpc = defineRpc({
+  name: "team.project.save",
+  input: z.object({ cwd: z.string(), nodes: teamSchema }),
+  output: teamSchema,
+});
+export const projectTeamsRpc = defineRpc({
+  name: "team.project.list",
+  input: z.object({}),
+  output: z.array(
+    z.object({ id: z.string(), name: z.string(), nodes: teamSchema }),
+  ),
+});
+export const saveTeamRpc = defineRpc({
+  name: "team.save",
+  input: z.object({ nodes: teamSchema }),
+  output: teamSchema,
+});
+export const workRpc = defineRpc({
+  name: "work.list",
+  input: z.object({ cwd: z.string() }),
+  output: z.array(workSchema),
+});
+export const previewRpc = defineRpc({
+  name: "role.preview",
+  input: z.object({
+    cwd: z.string(),
+    role: z.string(),
+    workId: z.string().optional(),
+    projectTeam: z.boolean().optional(),
+  }),
+  output: z.object({ text: z.string() }),
+});
