@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 import { isDeepStrictEqual } from "node:util";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types";
 import type { PluginLaunchWrap } from "@getpaseo/plugin/server";
 import { primaryDisabledTools, supportedProviders, type RoleNode } from "../shared/contract";
 import { workerGuardWrap } from "./worker-guard";

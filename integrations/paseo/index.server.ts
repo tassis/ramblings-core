@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./server/paseo-types";
 import { draftingTool } from "./server/drafting";
 import { registerMissionExecution } from "./server/mission";
 import { createCollaborationTool, createCollaboratorFollowupTool } from "./server/collaboration";

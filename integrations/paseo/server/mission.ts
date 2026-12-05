@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { defineAgentTool, type PluginServerContext, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "./paseo-types";
 import { missionConfirmRpc, missionControlRpc, missionHandoffRpc, deployPresetRpc, activatePresetRpc, deployedRolesKey, retiredExecutionKey, executionAgentKey, missionRunKey, missionRunSchema, roleKey, roleConfigKey, projectTeamKey, nodeSchema, workBindRpc, workKey, workSchema, type MissionRun } from "../shared/contract";
 import { core, showWork, roleNode, readProjectTeam, readTeam, missionPreference, projectIdentity } from "./core";
 import { missionPreferenceRpc } from "../shared/contract";
