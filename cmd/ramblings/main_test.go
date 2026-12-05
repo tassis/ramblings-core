@@ -16,8 +16,12 @@ func TestRun(t *testing.T) {
 		{"default help", nil, 0, "Usage:"},
 		{"help", []string{"help"}, 0, "Usage:"},
 		{"version", []string{"version"}, 0, version},
-		{"unknown", []string{"unknown"}, 2, "Invalid command"},
-		{"extra arguments", []string{"version", "extra"}, 2, "Invalid command"},
+		{"unknown", []string{"unknown"}, 2, "unknown command"},
+		{"extra arguments", []string{"version", "extra"}, 2, "unknown command"},
+		{"nested help", []string{"mission", "propose", "--help"}, 0, "--revision"},
+		{"unknown subcommand", []string{"work", "unknown"}, 2, "unknown command"},
+		{"missing revision", []string{"mission", "confirm", "id"}, 2, "revision"},
+		{"conflicting project flags", []string{"work", "list", "--project", ".", "--project-id", "id"}, 2, "project"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer

@@ -1,33 +1,51 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/spf13/cobra"
 )
 
 const version = "0.1.0-dev"
 
-func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stdout, "Usage: ramblings <command>\n\nCommands:\n  version   Print the core version\n  paths     Show configuration and state paths\n  role      List, show or materialize role definitions\n  skill     List, show or materialize skill bundles\n  help      Show this help")
-		return 0
-	}
-	if len(args) == 1 && (args[0] == "version" || args[0] == "--version") {
-		fmt.Fprintln(stdout, version)
-		return 0
-	}
-	if args[0] == "role" || args[0] == "skill" || args[0] == "paths" {
-		if err := runAssets(args, stdout); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 2
-		}
-		return 0
-	}
-	fmt.Fprintf(stderr, "Invalid command: %q. Run ramblings help.\n", args[0])
-	return 2
+func newRoot() *cobra.Command {
+	root := &cobra.Command{Use: "ramblings", Short: "Portable agent roles, skills and work tracking", Version: version, SilenceUsage: true, SilenceErrors: true, Args: cobra.NoArgs, RunE: showHelp}
+	root.SetVersionTemplate("{{.Version}}\n")
+	root.PersistentFlags().Bool("json", false, "Output machine-readable JSON")
+	root.AddCommand(&cobra.Command{Use: "version", Short: "Print the core version", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), version)
+		return err
+	}}, newPathsCommand(), newAssetCommand("role"), newAssetCommand("skill"), newProjectCommand(), newWorkCommand(), newMissionCommand(), newChecklistCommand(), newAcceptanceCommand(), newArtifactCommand())
+	return root
 }
 
-func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+func showHelp(cmd *cobra.Command, args []string) error {
+	return cmd.Help()
 }
+
+func jsonOutput(cmd *cobra.Command) bool { value, _ := cmd.Flags().GetBool("json"); return value }
+
+func output(cmd *cobra.Command, value any) error {
+	encoder := json.NewEncoder(cmd.OutOrStdout())
+	if !jsonOutput(cmd) {
+		encoder.SetIndent("", "  ")
+	}
+	return encoder.Encode(value)
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	root := newRoot()
+	root.SetArgs(args)
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+	if err := root.Execute(); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	return 0
+}
+
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
