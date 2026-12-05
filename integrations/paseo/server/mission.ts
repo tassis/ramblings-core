@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { defineAgentTool, type PluginServerContext, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { PaseoAgent, PaseoAgentHandle } from "@getpaseo/client";
+import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import { missionConfirmRpc, missionControlRpc, missionHandoffRpc, deployPresetRpc, activatePresetRpc, deployedRolesKey, retiredExecutionKey, executionAgentKey, missionRunKey, missionRunSchema, roleKey, roleConfigKey, projectTeamKey, nodeSchema, workBindRpc, workKey, workSchema, type MissionRun } from "../shared/contract";
-import { core, showWork, roleNode, readProjectTeam, readTeam } from "./core";
+import { core, showWork, roleNode, readProjectTeam, readTeam, missionPreference, projectIdentity } from "./core";
+import { missionPreferenceRpc } from "../shared/contract";
 import { draftEditRpc } from "../shared/contract";
 import { draftWork } from "./drafting";
 import { checkPrimaryPolicy, checkWorkerPolicy } from "./permissions";
+import { hasBlockedRemainingTasks, missionStartBlocker } from "../shared/mission-state";
 
 function validateModel(agent: PaseoAgent) {
   const saved = agent.metadata?.[roleConfigKey];
@@ -40,6 +42,28 @@ export function registerMissionExecution(server: PluginServerContext) {
   const locks = new Map<string, Promise<unknown>>();
   const runtimeId = randomUUID();
   let stopped = false;
+  server.handle(missionPreferenceRpc, async ({ cwd, enabled }, { paseo }) => {
+    const value = missionPreference(cwd, enabled);
+    if (enabled !== false) return value;
+    const projectId = projectIdentity(cwd).id;
+    let cursor: string | undefined;
+    do {
+      const page = await paseo.agents.list({ page: { limit: 100, cursor } });
+      for (const { agent } of page.entries) {
+        if (agent.archivedAt || agent.metadata?.[roleKey] !== "orchestrator" ||
+            runOf(agent)?.status !== "running" || projectIdentity(agent.cwd).id !== projectId) continue;
+        await serial(agent.id, async () => {
+          const handle = paseo.agents.ref(agent.id);
+          const current = (await handle.refresh())?.agent;
+          const run = current && runOf(current);
+          if (current && run?.status === "running")
+            await settle(handle, current, run, "paused", "Auto execution is off; review and resume explicitly");
+        });
+      }
+      cursor = page.pageInfo.nextCursor ?? undefined;
+    } while (cursor);
+    return value;
+  });
   function serial<T>(id: string, operation: () => Promise<T>): Promise<T> {
     const next = (locks.get(id) ?? Promise.resolve()).catch(() => {}).then(operation);
     locks.set(id, next);
@@ -47,6 +71,29 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (locks.get(id) === next) locks.delete(id);
     }).catch(() => {});
     return next;
+  }
+
+  async function projectStart<T>(agentId: string, paseo: PaseoApi, operation: () => Promise<T>) {
+    const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!agent) throw new Error("Agent is unavailable");
+    const projectId = projectIdentity(agent.cwd).id;
+    return serial(`project:${projectId}`, operation);
+  }
+
+  async function assertProjectAvailable(agent: PaseoAgent, executionId: string | undefined, paseo: PaseoApi) {
+    const projectId = projectIdentity(agent.cwd).id;
+    let cursor: string | undefined;
+    do {
+      const page = await paseo.agents.list({ page: { limit: 100, cursor } });
+      for (const { agent: other } of page.entries) {
+        if (other.id === executionId || other.archivedAt || other.metadata?.[roleKey] !== "orchestrator") continue;
+        const run = runOf(other);
+        if (!run || !(run.status === "running" || run.cleanupPending || other.status === "running")) continue;
+        if (projectIdentity(other.cwd).id === projectId)
+          throw new Error("Another Mission is executing in this project; wait until it stops");
+      }
+      cursor = page.pageInfo.nextCursor ?? undefined;
+    } while (cursor);
   }
 
   async function dispatch(agent: PaseoAgentHandle, run: MissionRun) {
@@ -104,8 +151,8 @@ export function registerMissionExecution(server: PluginServerContext) {
     return stopContinuation(handle, run, "paused", "Execution interrupted; inspect native session and resume explicitly");
   }
 
-  server.handle(missionControlRpc, async ({ agentId, action, workId, runId }, { paseo }) =>
-    serial(agentId, async () => {
+  server.handle(missionControlRpc, async ({ agentId, action, workId, revision, runId }, { paseo }) => {
+    const control = () => serial(agentId, async () => {
       const handle = paseo.agents.ref(agentId);
       const agent = (await handle.refresh())?.agent;
       if (!agent || agent.archivedAt) throw new Error("Agent is unavailable");
@@ -135,13 +182,17 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (agent.status !== "idle" || agent.pendingPermissions.length) throw new Error("Wait until the agent is idle");
       if (!workId || agent.metadata?.[workKey] !== workId) throw new Error("Bind the Mission Work Item first");
       const work = showWork(agent.cwd, workId);
-      if (work.status !== "active" || !work.mission?.confirmed?.length || work.mission.proposal)
-        throw new Error("Start requires an active confirmed Mission without a pending proposal");
+      if (revision !== undefined && work.revision !== revision)
+        throw new Error("Review the current confirmed Mission before starting execution");
+      const blocker = missionStartBlocker(work);
+      if (blocker) throw new Error(blocker);
       const queue = await handle.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
-      return dispatch(handle, { id: randomUUID(), runtimeId, workId, status: "running", revision: work.revision, confirmedRevisions: work.mission.confirmed.length, unchangedTurns: 0 });
-    }),
-  );
+      await assertProjectAvailable(agent, agentId, paseo);
+      return dispatch(handle, { id: randomUUID(), runtimeId, workId, status: "running", revision: work.revision, confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0 });
+    });
+    return action === "start" ? projectStart(agentId, paseo, control) : control();
+  });
 
   server.handle(activatePresetRpc, async ({ agentId, project }, { paseo }) =>
     serial(agentId, async () => {
@@ -273,7 +324,7 @@ export function registerMissionExecution(server: PluginServerContext) {
   );
 
   server.handle(missionHandoffRpc, async ({ agentId, workId, revision }, { paseo }) =>
-    serial(agentId, async () => {
+    projectStart(agentId, paseo, () => serial(agentId, async () => {
       const parent = paseo.agents.ref(agentId);
       const agent = (await parent.refresh())?.agent;
       if (!agent || agent.archivedAt || agent.metadata?.[roleKey] !== "conductor" ||
@@ -300,7 +351,7 @@ export function registerMissionExecution(server: PluginServerContext) {
         }
       }
       const work = showWork(agent.cwd, workId);
-      if (work.revision !== revision || work.status !== "active" || !work.mission?.confirmed?.length || work.mission.proposal)
+      if (work.revision !== revision || missionStartBlocker(work))
         throw new Error("Review the current confirmed Mission before starting execution");
       const projectTeam = agent.metadata?.[projectTeamKey];
       const team = projectTeam ? readProjectTeam(agent.cwd) : undefined;
@@ -308,13 +359,13 @@ export function registerMissionExecution(server: PluginServerContext) {
         throw new Error("Selected project team is unavailable");
       const node = roleNode("orchestrator", team?.nodes);
       await checkWorkerPolicy(node, agent.cwd, paseo);
+      await assertProjectAvailable(agent, existing?.id, paseo);
       const run: MissionRun = {
         id: randomUUID(), runtimeId, workId, status: "running", revision,
-        confirmedRevisions: work.mission.confirmed.length, unchangedTurns: 0,
+        confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0,
         continuationMessageId: randomUUID(),
       };
-      if (existing && !existing.archivedAt && !runOf(existing) &&
-          (!existing.metadata?.[workKey] || existing.metadata?.[workKey] === workId)) {
+      if (existing && !existing.archivedAt) {
         if (existing.status !== "idle" || existing.pendingPermissions.length ||
             JSON.stringify(existing.metadata?.[roleConfigKey]) !== JSON.stringify(node) ||
             (node.modeId && existing.currentModeId !== node.modeId) ||
@@ -348,7 +399,7 @@ export function registerMissionExecution(server: PluginServerContext) {
       });
       await parent.setMetadata({ [executionAgentKey]: child.id });
       return child.id;
-    }),
+    })),
   );
 
   server.handle(workBindRpc, async ({ agentId, workId }, { paseo }) =>
@@ -373,7 +424,18 @@ export function registerMissionExecution(server: PluginServerContext) {
       const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
       if (!agent || agent.archivedAt || agent.metadata?.[roleKey] !== "conductor" || agent.metadata?.[workKey] !== workId)
         throw new Error("Bind the Work Item to a Conductor first");
-      return workSchema.parse(draftWork({ ...edit, id: workId, revision }, agent.cwd)).revision;
+      const apply = () => workSchema.parse(draftWork({ ...edit, id: workId, revision }, agent.cwd)).revision;
+      const linked = agent.metadata?.[executionAgentKey];
+      if (edit.operation !== "propose_mission" && typeof linked === "string" && linked !== agentId) {
+        return serial(linked, async () => {
+          const child = (await paseo.agents.ref(linked).refresh())?.agent;
+          const run = child && runOf(child);
+          if (run?.workId === workId && (run.status === "running" || run.cleanupPending || child?.status === "running"))
+            throw new Error("Pause the Mission and wait for execution to stop before editing tasks");
+          return apply();
+        });
+      }
+      return apply();
     }),
   );
 
@@ -470,9 +532,10 @@ export function registerMissionExecution(server: PluginServerContext) {
         if (work.mission?.proposal) return pause("A Mission revision awaits confirmation");
         if (run.confirmedRevisions !== undefined && work.mission?.confirmed?.length !== run.confirmedRevisions)
           return pause("Confirmed Mission changed; review and resume explicitly");
-        const tasks = work.checklist ?? [];
-        if (tasks.some(t => t.status === "blocked") && !tasks.some(t => t.status === "pending" || t.status === "working"))
+        if (hasBlockedRemainingTasks(work))
           return pause("Remaining checklist tasks are blocked");
+        if (!missionPreference(current.cwd))
+          return pause("Auto execution is off; review and resume explicitly");
         if (current.pendingPermissions.length) return pause("Permission decision required");
         // A user message already in flight takes priority; its turn will
         // reconcile the current objective and trigger the next boundary.

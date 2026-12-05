@@ -25,7 +25,7 @@ Use the normal local Paseo plugin installation mechanism for this directory.
   **Import / export** exchanges portable JSON. Add roles with **+ Role** and
   select a provider/model using Paseo's live catalog. The editor summarizes
   Read, Edit, Execute and Delegate
-  separately. Built-in roles have fixed OpenCode-oriented access policies;
+  separately. Built-in roles have fixed harness-specific access policies;
   only custom role assets expose the policy picker. New or edited built-in
   entries must use their role's policy when saved:
   managed orchestration for Orchestrator, edit/command approval for
@@ -47,14 +47,25 @@ Use the normal local Paseo plugin installation mechanism for this directory.
   (`presets/paseo/config.json` and `presets/paseo/projects/`).
   Saving the active configuration from an idle Conductor refreshes its native
   session instructions and available collaborators.
-  In a new composer, select that team explicitly before selecting a role.
-  Agent creation validates the team against the actual project. Repository
+  A new Conductor automatically uses its actual project's saved team,
+  falling back to the shared user team. Direct collaborator selections
+  in the composer use the shared user team; project teams are configured
+  and deployed through the workbench. Agent creation validates explicit
+  team bindings against the actual project. Repository
   files do not automatically activate role or permission settings.
 - Select Conductor in a **new** agent composer to keep the user's chosen
-  model. Selecting Conductor with OpenCode automatically prepares/selects
-  the managed Primary provider and Plan mode; ordinary OpenCode creation
-  with Conductor metadata is rejected. Other supported native providers
-  retain their provider-specific behavior. Conductor uses its own discussion skills;
+  model. Selecting Conductor with OpenCode or OMP automatically
+  prepares/selects the managed Primary provider. OpenCode uses Plan mode
+  and OMP uses Always Ask. Ordinary creation with Conductor metadata for these
+  harnesses is rejected. Pi Conductor is not yet supported because direct
+  Ramblings tool exposure is unverified; Pi remains available for workers.
+  Paseo 0.19.1 does not pass Pi's MCP `exposure` or `toolExposure` options
+  through its provider configuration. With Pi 1.8.0 the injected server
+  defaults to Code Mode exposure; an isolated exact-name tool-search probe
+  returned no matching Ramblings tools. Conductor creation remains blocked
+  until a supported, restricted tool exposure path is verified.
+  Other supported native providers retain their
+  provider-specific behavior. Conductor uses its own discussion skills;
   legacy Conductor entries in saved teams are retained but no longer select
   its provider, model or skills. Selecting an execution/collaborator role
   sets the configured provider and model before role metadata is saved. The creation hook
@@ -62,8 +73,8 @@ Use the normal local Paseo plugin installation mechanism for this directory.
 - The role and working methods are appended at session open, without changing
   the visible user prompt. The instruction preview shows the same generated
   content. Ordinary agents without an explicit role remain unaffected.
-- The Work Items panel reads current Mission acceptance and Checklist state
-  through the Go CLI. In **Ramblings Work** on an agent, select an item and bind
+- The Missions panel reads current Mission acceptance and Checklist state
+  through the Go CLI. In **Missions** on an agent, select an item and bind
   it to that agent; clear the binding when needed. The reference is stored in
   native Paseo metadata, not Core state.
 
@@ -84,6 +95,12 @@ Use the normal local Paseo plugin installation mechanism for this directory.
   A new managed OpenCode Conductor is forced to Plan mode with native
   edit and shell denied. Previously created managed Conductors that lack
   these options must use a new session; their history is preserved.
+  Managed OMP Conductors use the per-launch discussion guard. It permits
+  native reads, Ramblings drafting and advisory collaboration, and selected
+  read-only agent status tools. Direct product edits and shell calls are
+  denied. OMP additionally uses native per-tool deny rules for edit, write,
+  and bash. Existing unguarded OMP Conductors must be recreated for the new policy;
+  their historical transcripts remain accessible.
 - `approval-gated`: OMP worker profile with Paseo tools disabled and native
   Always Ask mode. Write and exec operations require the provider's approval
   flow. It is not read-only and does not restrict every extension.
@@ -97,6 +114,21 @@ Use the normal local Paseo plugin installation mechanism for this directory.
   native edit allowed and shell commands requiring approval. Tasks,
   external-directory access and Paseo orchestration are restricted. Shell
   approval is not an OS restriction on where a command can write.
+  OMP and Pi workers use the same role policies through a managed, per-launch
+  native extension and tool selection. OMP uses Always Ask for read-only
+  roles and Write mode for implementers, with a native approval configuration
+  overlay to deny writes for read-only roles and prompt for bash for writers.
+  Pi has no matching native mode; its extension requests a native Paseo
+  confirmation before bash. Unknown tools are denied by the worker guard.
+  These controls apply to the model tool pipeline. Trusted extensions and
+  the harness process itself are not sandboxed. The guard and overlay are
+  automatically generated under the Ramblings configuration directory; no
+  separate Pi permission plugin or change to the user's global Pi/OMP
+  configuration is required. Skill discovery is not disabled. The initial
+  verified versions are OMP 19.4.3 and Pi 1.8.0 on Linux; both were tested
+  with a local `omlx/inkling` model for read-only access, native writes, and
+  approving and denying a command. Other extension-provided tools are not
+  included in the worker allowlist.
 - `restricted-read-only` and `restricted-workspace-write`: use supported
   native provider restrictions with Paseo host tools disabled. No external
   launcher is required. Currently Codex is supported: the creation hook sets
@@ -119,8 +151,8 @@ The worker policies currently support collaborators, not Conductor or
 Orchestrator, which require selected Paseo orchestration tools. Primary
 roles are not yet isolated by Ramblings. A restricted collaborator must use a
 dedicated Paseo provider profile extending a supported built-in provider,
-with its Paseo tool catalog explicitly disabled. The role editor offers
-Dedicated provider profiles are prepared automatically for built-in
+with its Paseo tool catalog explicitly disabled. Dedicated provider profiles
+are prepared automatically for built-in
 roles when saving. Custom role editors retain manual provider preparation.
 The model remains the user's choice. For an isolated policy, a host
 administrator can configure the following entry in `agents.providers` in
@@ -156,7 +188,28 @@ restriction alone, and Skills/instructions are not a sandbox.
 
 ## Mission execution
 
-For a Conductor-first workflow, open the Conductor's **Ramblings Work** panel,
+The graph distinguishes native delegation (solid lines) from the suggested
+Implementer/Reviewer pairing (accent dashed lines). A review pair is shown
+only for an unambiguous pair of sibling sessions under the same parent.
+It indicates the role relationship, not a message or active review transfer.
+Currently review and correction assignments still use the Orchestrator.
+Direct peer review needs scoped communication tied to the same Work Item
+and task, preserving the worker's native permission policy.
+
+The **Missions** drawer separates the project list from the selected Mission
+details. Filter by active, draft or closed work, inspect checklist progress,
+and select the next ready Mission for review. **Auto execution** is a
+persisted project preference, off by default, shared across linked worktrees.
+An explicit Start/Resume binds execution to the selected confirmed Work Item.
+With the switch off, the current turn can finish but no subsequent turn is
+requested. Switching off also pauses running Missions and withdraws their
+queued continuations. Switching on does not start a Mission or resume a
+paused run. Each new Mission requires review and explicit start.
+Within a Paseo daemon, project-scoped start serialization and native
+execution snapshots prevent two Ramblings Mission runs from starting
+concurrently in the same project, including linked Git worktrees.
+
+For a Conductor-first workflow, open the Conductor's **Missions** drawer,
 bind the Work Item discussed in chat, review and confirm the proposal, and
 choose **Start Mission with Orchestrator**. This user action creates a native
 Orchestrator child with the configured team role, model, skills and the same

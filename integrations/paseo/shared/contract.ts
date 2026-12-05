@@ -25,12 +25,18 @@ export const missionRunSchema = z.object({
   reason: z.string().optional(),
 });
 export type MissionRun = z.infer<typeof missionRunSchema>;
+export const missionPreferenceRpc = defineRpc({
+  name: "mission.preference",
+  input: z.object({ cwd: z.string(), enabled: z.boolean().optional() }),
+  output: z.boolean(),
+});
 export const missionControlRpc = defineRpc({
   name: "mission.control",
   input: z.object({
     agentId: z.string(),
     action: z.enum(["start", "pause", "cancel", "recover", "cleanup"]),
     workId: z.string().optional(),
+    revision: z.number().int().positive().optional(),
     runId: z.string().optional(),
   }),
   output: missionRunSchema,
@@ -84,12 +90,14 @@ export function isBuiltInRole(role: string) {
   return builtInRoles.some(member => member === role);
 }
 export function builtInRoleHarnesses(role: string): readonly string[] {
-  return role === "orchestrator" || role === "conductor" ? supportedProviders : ["opencode"];
+  return role === "orchestrator" || role === "conductor" ? supportedProviders : ["opencode", "omp", "pi"];
 }
-export function defaultRolePolicy(role: string): Pick<RoleNode, "permissionPolicy" | "modeId"> {
+export function defaultRolePolicy(role: string, provider = "opencode"): Pick<RoleNode, "permissionPolicy" | "modeId"> {
   if (role === "orchestrator" || role === "conductor") return { permissionPolicy: "managed-orchestration", modeId: role === "conductor" ? "plan" : "build" };
-  if (role === "implementer") return { permissionPolicy: "known-tool-workspace-write", modeId: "build" };
-  return { permissionPolicy: "known-tool-read-only", modeId: "plan" };
+  const harness = provider.replace(/^ramblings-(opencode|omp|pi)-(primary|worker)$/, "$1");
+  const writable = role === "implementer";
+  return { permissionPolicy: writable ? "known-tool-workspace-write" : "known-tool-read-only",
+    modeId: harness === "omp" ? writable ? "write" : "ask" : harness === "pi" ? undefined : writable ? "build" : "plan" };
 }
 
 export function changedBuiltInRoles(nodes: RoleNode[], previous: RoleNode[]) {
@@ -134,7 +142,7 @@ export const permissionCheckRpc = defineRpc({
 });
 export const prepareRestrictedProviderRpc = defineRpc({
   name: "permission.prepare-provider",
-  input: z.object({ provider: z.enum(["codex", "omp", "opencode"]).default("codex") }),
+  input: z.object({ provider: z.enum(["codex", "omp", "opencode", "pi"]).default("codex") }),
   output: z.string(),
 });
 export const preparePrimaryProviderRpc = defineRpc({
@@ -175,7 +183,7 @@ export const presetSaveRpc = defineRpc({
   input: z.object({ name: presetNameSchema, team: portableTeamSchema, cwd: z.string().min(1).optional() }),
   output: portableTeamSchema,
 });
-export const conductorSkills = ["brainstorming", "brief-writing", "planning", "objective-alignment"];
+export const conductorSkills = ["brainstorming", "brief-writing", "mission-writing", "planning", "objective-alignment"];
 const builtInRoleSkills: Record<string, string[]> = {
   conductor: conductorSkills,
   orchestrator: ["planning", "implementation", "delegation", "verification", "objective-alignment"],
@@ -230,6 +238,7 @@ export const workSchema = z.object({
   title: z.string(),
   status: z.string(),
   revision: z.number(),
+  created_at: z.string().optional(),
   mission: z
     .object({
       confirmed: z

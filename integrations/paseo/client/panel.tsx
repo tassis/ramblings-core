@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Modal, Icon, ProviderIcon, SettingsSelect, copyText } from "@getpaseo/plugin/client/ui";
 import { WorkEditorFields, type WorkEditorValue } from "./work-editor";
 import { TeamDashboard } from "./team-dashboard";
+import { MissionList, MissionSection, MissionEntry } from "./missions-panel";
+import { missionStartBlocker, missionStatus, type MissionWork } from "../shared/mission-state";
 import { ActivityIndicator, Animated, View, Text, Pressable, ScrollView, TextInput } from "react-native";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -43,6 +45,7 @@ import {
   projectTeamRpc,
   projectTeamSaveRpc,
   missionControlRpc,
+  missionPreferenceRpc,
   missionHandoffRpc,
   executionAgentKey,
   workBindRpc,
@@ -66,6 +69,7 @@ export function TeamPanel(
   const rpcProject = useRpc(projectTeamRpc);
   const rpcProjectSave = useRpc(projectTeamSaveRpc);
   const rpcMission = useRpc(missionControlRpc);
+  const rpcPreference = useRpc(missionPreferenceRpc);
   const rpcHandoff = useRpc(missionHandoffRpc);
   const rpcBind = useRpc(workBindRpc);
   const rpcConfirm = useRpc(missionConfirmRpc);
@@ -128,6 +132,20 @@ export function TeamPanel(
     queryFn: () => rpcWork({ cwd: cwd! }),
     enabled: !!cwd,
     refetchInterval: 3000,
+    notifyOnChangeProps: ["data", "error"],
+  });
+  const preferenceKey = ["ramblings-mission-preference", props.host.id, cwd];
+  const preference = useQuery({
+    queryKey: preferenceKey,
+    queryFn: () => rpcPreference({ cwd: cwd! }),
+    enabled: !!cwd,
+    refetchInterval: 3000,
+    notifyOnChangeProps: ["data", "error"],
+  });
+  const changePreference = useMutation({
+    mutationFn: (enabled: boolean) => rpcPreference({ cwd: cwd!, enabled }),
+    onSuccess: value => cache.setQueryData(preferenceKey, value),
+    onError: error => setError(String(error)),
   });
   const providers = useQuery({
     queryKey: ["ramblings-providers", props.host.id, cwd],
@@ -141,6 +159,14 @@ export function TeamPanel(
   const [modelPicker, setModelPicker] = useState(false);
   const [pickerProvider, setPickerProvider] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(savedView?.selected ?? null);
+  const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
+  const sectionState = (workId: string, section: string) => {
+    const key = `${workId}:${section}`;
+    return {
+      open: expandedSections[key] ?? false,
+      onToggle: (open: boolean) => setExpandedSections(previous => ({ ...previous, [key]: open })),
+    };
+  };
   const [preview, setPreview] = useState("");
   const [error, setError] = useState("");
   const [presetName, setPresetName] = useState("");
@@ -177,17 +203,17 @@ export function TeamPanel(
     node.role !== "orchestrator" && node.role !== "conductor" && !node.permissionPolicy);
   const saveDestinationNodes = saveToProject ? projectTeam.data?.nodes : team.data?.nodes;
   const accessUpdates = changedBuiltInRoles(nodes, saveDestinationNodes ?? []).filter(node => {
-    const expected = defaultRolePolicy(node.role);
+    const expected = defaultRolePolicy(node.role, node.provider);
     return node.permissionPolicy !== expected.permissionPolicy ||
       (expected.permissionPolicy !== "managed-orchestration" && node.modeId !== expected.modeId) ||
-      node.provider === "opencode";
+      ["opencode", "omp", "pi"].includes(node.provider);
   });
   const incompatibleAccess = changedBuiltInRoles(nodes, saveDestinationNodes ?? []).filter(node =>
     node.provider && supportedProviders.includes(node.provider) && !builtInRoleHarnesses(node.role).includes(node.provider));
   const remainingRoles = team.data?.roles.filter(role => role.id !== "conductor" && !nodes.some(node => node.role === role.id)) ?? [];
   const active = nodes.find((n) => n.role === editing);
   const fixedRole = !!active && isBuiltInRole(active.role);
-  const fixedPolicy = active && fixedRole ? defaultRolePolicy(active.role) : undefined;
+  const fixedPolicy = active && fixedRole ? defaultRolePolicy(active.role, active.provider) : undefined;
   const displayedProvider = fixedRole ? active?.provider.replace(/^ramblings-(codex|opencode|omp|pi|claude)-(primary|worker)$/, "$1") : active?.provider;
   const roleAccessMismatch = !!fixedPolicy && (active?.permissionPolicy !== fixedPolicy.permissionPolicy ||
     (fixedPolicy.permissionPolicy !== "managed-orchestration" && active?.modeId !== fixedPolicy.modeId));
@@ -333,16 +359,24 @@ export function TeamPanel(
     !nodes.some(node => node.role === "orchestrator") ? "Add an Orchestrator to the team." :
     unconfiguredRoles.length ? `Choose a harness and model for: ${unconfiguredRoles.join(", ")}.` : "";
   const executionStatus = executionId !== agentId ? linkedStatus : agentStatus;
+  const item = works.data?.find((w) => w.id === selected);
+  const executingWork = (id: string) => missionRun?.workId === id &&
+    (missionRun.status === "running" || !!missionRun.cleanupPending || executionStatus === "running");
+  const canEditChecklist = !!item && agentRole === "conductor" && boundWork === item.id &&
+    ["draft", "active"].includes(item.status) && !executingWork(item.id);
   const missionControl = useMutation({
     mutationFn: (action: "start" | "pause" | "cancel" | "recover" | "cleanup") =>
-      rpcMission({ agentId: executionId!, action, workId: typeof boundWork === "string" ? boundWork : undefined, runId: missionRun?.id }),
+      rpcMission({ agentId: executionId!, action, workId: item?.id, revision: action === "start" ? item?.revision : undefined, runId: missionRun?.id }),
     onError: (e) => setError(String(e)),
   });
-  const selectedId =
-    selected ?? (typeof boundWork === "string" ? boundWork : null);
-  const item = works.data?.find((w) => w.id === selectedId);
   const mission = item?.mission?.confirmed?.at(-1);
   const proposal = item?.mission?.proposal;
+  const canControlMission = !!agentId && (agentRole === "conductor" || agentRole === "orchestrator");
+  const executionBlocker = item && (missionStartBlocker(item) ??
+    (missionRun?.cleanupPending ? "Resolve continuation cleanup first." :
+      agentStatus !== "idle" ? "Wait until the current agent is idle." :
+      agentRole === "conductor" && linkedWork === item.id && executionStatus !== "idle" ? "Wait until the Orchestrator is idle." :
+      agentRole === "conductor" && linkedWork !== item.id && missionRun?.status === "paused" ? "Finish or cancel the previous Mission first." : undefined));
   const [workEditor, setWorkEditor] = useState<(WorkEditorValue & { workId: string; revision: number }) | null>(null);
   const [workEditorError, setWorkEditorError] = useState("");
   const openWorkEditor = (editor: WorkEditorValue) => {
@@ -367,9 +401,33 @@ export function TeamPanel(
     },
     onError: error => setWorkEditorError(String(error)),
   });
-  const handoff = useMutation({
-    mutationFn: () => rpcHandoff({ agentId: agentId!, workId: item!.id, revision: item!.revision }),
-    onError: (e) => setError(String(e)),
+  const [launchReview, setLaunchReview] = useState<MissionWork | null>(null);
+  const [evidenceDetail, setEvidenceDetail] = useState<{ title: string; text: string } | null>(null);
+  const [launchError, setLaunchError] = useState("");
+  const launch = useMutation({
+    mutationFn: async (action: "confirm" | "start") => {
+      const reviewed = launchReview!;
+      if (item?.id !== reviewed.id || item.revision !== reviewed.revision)
+        throw new Error("Mission changed. Close and reopen the review.");
+      if (boundWork !== reviewed.id)
+        await rpcBind({ agentId: agentId!, workId: reviewed.id });
+      if (action === "confirm") {
+        const revision = await rpcConfirm({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision });
+        const refreshed = await works.refetch();
+        const confirmed = refreshed.data?.find(work => work.id === reviewed.id);
+        if (!confirmed || confirmed.revision !== revision || confirmed.mission?.proposal)
+          throw new Error("Mission changed after confirmation. Close and reopen the review.");
+        setLaunchReview(confirmed);
+        return;
+      }
+      if (agentRole === "conductor" && linkedWork !== reviewed.id)
+        await rpcHandoff({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision });
+      else
+        await rpcMission({ agentId: executionId!, action: "start", workId: reviewed.id, revision: reviewed.revision, runId: missionRun?.id });
+      setLaunchReview(null);
+    },
+    onMutate: () => setLaunchError(""),
+    onError: error => setLaunchError(String(error)),
   });
   const deploy = useMutation({
     mutationFn: async ({ replace, expectedAgentId, saveProject }: { replace: boolean; expectedAgentId?: string; saveProject?: boolean }) => {
@@ -380,11 +438,6 @@ export function TeamPanel(
     },
     onMutate: () => setError(""),
     onSuccess: () => setShowTeamEditor(false),
-    onError: (e) => setError(String(e)),
-  });
-  const confirmation = useMutation({
-    mutationFn: () => rpcConfirm({ agentId: agentId!, workId: item!.id, revision: item!.revision }),
-    onSuccess: () => cache.invalidateQueries({ queryKey: ["ramblings-work", props.host.id, cwd] }),
     onError: (e) => setError(String(e)),
   });
   const text = { color: theme.colors.foreground };
@@ -484,10 +537,10 @@ export function TeamPanel(
         {agentRole === "orchestrator" && parentRole === "conductor" && parentWorkspaceId && parentWorkspaceId !== workspaceId && props.navigation
           ? button("Back to Conductor", () => props.navigation!.openWorkspace({ workspaceId: parentWorkspaceId })) : null}
         </View>
-        <Pressable accessibilityRole="button" accessibilityLabel={overlay ? "Hide Work Items" : "Show Work Items"} accessibilityState={{ expanded: overlay }}
+        <Pressable accessibilityRole="button" accessibilityLabel={overlay ? "Hide Missions" : "Show Missions"} accessibilityState={{ expanded: overlay }}
           onPress={() => setOverlay(value => !value)} style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, margin: 3, borderRadius: 6, backgroundColor: overlay ? theme.colors.surface2 : theme.colors.surface1 }}>
           <Icon name={overlay ? "PanelRightClose" : "PanelRightOpen"} size={15} color={theme.colors.foreground} />
-          <Text style={text}>Work{missionRun ? ` · ${missionRun.status}` : ""}</Text>
+          <Text style={text}>Missions{missionRun ? ` · ${missionRun.status}` : ""}</Text>
         </Pressable>
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
@@ -587,15 +640,21 @@ export function TeamPanel(
         </Modal>
         {overlay || drawerVisible ? <Animated.View pointerEvents={overlay ? "auto" : "none"} accessibilityElementsHidden={!overlay} importantForAccessibility={overlay ? "auto" : "no-hide-descendants"} style={{ position: "absolute", right: 0, top: 4, bottom: 4, width: Math.min(380, Math.max(0, panelWidth - 24)), borderWidth: 1, borderColor: theme.colors.border, borderRadius: 12, backgroundColor: theme.colors.surface0, elevation: 8, shadowColor: theme.colors.foreground, shadowOpacity: 0.13, shadowRadius: 12, zIndex: 20, transform: [{ translateX: drawerSlide.interpolate({ inputRange: [0, 1], outputRange: [0, Math.min(400, panelWidth)] }) }] }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 12, borderBottomWidth: 1, borderColor: theme.colors.border }}>
-          <Text style={{ ...text, fontSize: 15, fontWeight: "600" }}>Work Items</Text>
-          <Pressable accessibilityRole="button" accessibilityLabel="Close Work Items" onPress={() => setOverlay(false)} style={{ padding: 5 }}><Icon name="X" size={17} color={theme.colors.foregroundMuted} /></Pressable>
+          <Pressable accessibilityRole="button" disabled={!item} onPress={() => { setSelected(null); props.tab.setState({ mode, selected: null, projectMode }); }}>
+            <Text style={{ ...text, fontSize: 15, fontWeight: "600" }}>{item ? "‹ Missions" : "Missions"}</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel="Close Missions" onPress={() => setOverlay(false)} style={{ padding: 5 }}><Icon name="X" size={17} color={theme.colors.foregroundMuted} /></Pressable>
         </View>
         <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10 }}>
         <View style={{ minWidth: 0 }}>
-          {agentId && missionRun ? (
+          <View style={{ gap: 4, marginBottom: 10 }}>
+            {button(`Auto execution: ${preference.data === undefined ? "…" : preference.data ? "ON" : "OFF"}`,
+              () => changePreference.mutate(!preference.data), !cwd || preference.data === undefined || changePreference.isPending)}
+            <Text style={muted}>{preference.data ? "Continue the explicitly started Mission after each turn." : "Start or resume a selected Mission for one turn."} Each new Mission requires your review and start.</Text>
+          </View>
+          {agentId && missionRun && (item?.id === missionRun.workId || !works.data?.some(work => work.id === missionRun.workId)) ? (
             <View style={{ gap: 4, padding: 8 }}>
               <Text style={text}>Mission execution: {missionRun.status}</Text>
-              <Text style={muted}>{missionRun.workId}{executionId !== agentId ? ` · Orchestrator ${executionId}` : ""}</Text>
               {missionRun.reason ? <Text style={muted}>{missionRun.reason}</Text> : null}
               {missionRun.cleanupPending ? <>
                 <Text style={muted}>Queued continuation cleanup is pending.</Text>
@@ -610,26 +669,15 @@ export function TeamPanel(
                 : null}
             </View>
           ) : null}
-          {works.data?.map((w) => (
-            <View key={w.id}>
-              {button(
-                (w.id === selectedId ? "✓ " : "") + w.title + " · " + w.status,
-                () => { setSelected(w.id); props.tab.setState({ mode, selected: w.id, projectMode }); },
-              )}
-            </View>
-          ))}
-          {!works.data?.length ? (
-            <Text style={muted}>No tracked work in this project.</Text>
-          ) : null}
+          {!item ? <MissionList works={works.data ?? []} run={missionRun} boundWork={boundWork} theme={theme}
+            onSelect={id => { setSelected(id); props.tab.setState({ mode, selected: id, projectMode }); }} /> : null}
           {item ? (
-            <View style={{ padding: 8 }}>
-              <Text style={text}>
-                {item.title} · revision {item.revision}
-              </Text>
-              <Text style={muted}>{item.id}</Text>
-              {agentId
+            <View key={item.id} style={{ padding: 8, gap: 6 }}>
+              <Text style={{ ...text, fontSize: 18, fontWeight: "600" }}>{item.title}</Text>
+              <Text style={muted}>{missionStatus(item, missionRun)}</Text>
+              {agentId && boundWork !== item.id
                 ? button(
-                    "Bind selected Work Item to this agent",
+                    "Bind only (for editing)",
                     () =>
                       void run(async () => {
                         if (typeof agentRole !== "string")
@@ -639,12 +687,8 @@ export function TeamPanel(
                      missionRun?.status === "running" || !!missionRun?.cleanupPending || agentStatus !== "idle",
                   )
                 : null}
-               {agentId && (agentRole === "orchestrator" || agentRole === "conductor") && boundWork === item.id && missionRun?.status !== "running"
-                 ? button(agentRole === "conductor" && linkedWork !== item.id ? "Start Mission with Orchestrator" : "Start / resume Mission",
-                     () => agentRole === "conductor" && linkedWork !== item.id ? handoff.mutate() : missionControl.mutate("start"),
-                     handoff.isPending || missionControl.isPending || confirmation.isPending || !!missionRun?.cleanupPending || agentStatus !== "idle" ||
-                     (agentRole === "conductor" && linkedWork === item.id && executionStatus !== "idle") || item.status !== "active" || !mission || !!proposal)
-                 : null}
+              {canControlMission && ["draft", "active"].includes(item.status) && (proposal || mission) ?
+                button(proposal ? "Review & confirm Mission" : "Review & start Mission", () => { setLaunchError(""); setLaunchReview(item); }, missionRun?.status === "running") : null}
               <Text style={{ ...text, fontWeight: "600", marginTop: 8 }}>
                 Mission
               </Text>
@@ -658,17 +702,13 @@ export function TeamPanel(
                  <View style={{ gap: 4, paddingVertical: 8 }}>
                    <Text style={text}>Pending Mission proposal: {proposal.objective}</Text>
                    {([["Constraints", proposal.constraints], ["Non-goals", proposal.non_goals], ["Decisions", proposal.decisions]] as const).map(([label, values]) => (
-                     <View key={label}>
-                       <Text style={muted}>{label}: {values?.join("; ") || "None"}</Text>
-                     </View>
+                     <MissionSection key={label} title={`Proposed ${label.toLowerCase()}`} theme={theme}>
+                       <Text style={muted}>{values?.join("; ") || "None"}</Text>
+                     </MissionSection>
                    ))}
-                   <Text style={text}>Proposed acceptance criteria</Text>
-                   {proposal.acceptance.map(c => <Text key={c.id} style={muted}>{c.id}: {c.text}</Text>)}
-                   <Text style={muted}>Confirmation replaces the current objective and clears previous acceptance evidence.</Text>
-                    {agentId && (agentRole === "orchestrator" || agentRole === "conductor") && boundWork === item.id
-                     ? button("Confirm displayed Mission proposal", () => confirmation.mutate(),
-                        confirmation.isPending || missionControl.isPending || agentStatus !== "idle" || missionRun?.status === "running" || !!missionRun?.cleanupPending)
-                     : null}
+                   <MissionSection title="Proposed acceptance criteria" theme={theme}>
+                     {proposal.acceptance.map(c => <Text key={c.id} style={muted}>{c.id}: {c.text}</Text>)}
+                   </MissionSection>
                  </View>
                ) : null}
               {(
@@ -679,48 +719,45 @@ export function TeamPanel(
                 ] as const
               ).map(([label, values]) =>
                 values?.length ? (
-                  <View key={label}>
-                    <Text style={text}>{label}</Text>
+                  <MissionSection key={label} title={label} theme={theme}>
                     {values.map((value, index) => (
                       <Text key={index} style={muted}>
                         {value}
                       </Text>
                     ))}
-                  </View>
+                  </MissionSection>
                 ) : null,
               )}
-              {mission?.acceptance.map((c) => (
-                <View key={c.id}>
-                  <Text style={muted}>
-                    {item.mission?.evidence?.[c.id] ? "✓" : "○"} {c.text}
-                  </Text>
-                  {item.mission?.evidence?.[c.id] ? (
-                    <Text style={muted}>{item.mission.evidence[c.id]}</Text>
-                  ) : null}
-                </View>
+              {mission ? <MissionSection key="acceptance" {...sectionState(item.id, "acceptance")} title={`Acceptance · ${mission.acceptance.filter(c => !!item.mission?.evidence?.[c.id]).length}/${mission.acceptance.length} verified`} theme={theme}>
+              {mission.acceptance.map((c) => (
+                <MissionEntry key={c.id} title={c.text} theme={theme}
+                  status={item.mission?.evidence?.[c.id] ? "✓ Verified" : "○ Pending"}
+                  color={item.mission?.evidence?.[c.id] ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
+                  onEvidence={item.mission?.evidence?.[c.id] ? () => setEvidenceDetail({ title: c.text, text: item.mission!.evidence![c.id] }) : undefined} />
               ))}
-              <Text style={{ ...text, fontWeight: "600", marginTop: 8 }}>
-                Checklist
-              </Text>
-              <Text style={muted}>{item.checklist?.filter(t => t.status === "completed" || t.status === "skipped").length ?? 0} / {item.checklist?.length ?? 0} settled</Text>
-              {agentRole === "conductor" && boundWork === item.id && ["draft", "active"].includes(item.status) ? button("Add pending task", () => openWorkEditor({ operation: "add_task", value: { id: "", title: "" } })) : null}
+              </MissionSection> : null}
+              <MissionSection key="checklist" {...sectionState(item.id, "checklist")} title={`Checklist · ${item.checklist?.filter(t => t.status === "completed" || t.status === "skipped").length ?? 0}/${item.checklist?.length ?? 0} settled`} theme={theme}>
+              {canEditChecklist ? button("Add pending task", () => openWorkEditor({ operation: "add_task", value: { id: "", title: "" } })) : null}
               {item.checklist?.map((t) => (
-                <View key={t.id} style={{ paddingVertical: 4 }}>
-                  <Text style={text}>
-                    {t.status} · {t.title}
-                  </Text>
-                  {t.evidence || t.blocker ? (
-                    <Text style={muted}>{t.evidence || t.blocker}</Text>
-                  ) : null}
-                  {agentRole === "conductor" && boundWork === item.id && t.status === "pending" && !t.evidence && ["draft", "active"].includes(item.status) ? <>
+                <MissionEntry key={t.id} title={t.title} theme={theme}
+                  status={t.status === "completed" ? "✓ Completed" : t.status === "blocked" ? "⚠ Blocked" : t.status === "working" ? "● In progress" : t.status === "skipped" ? "— Skipped" : "○ Pending"}
+                  color={t.status === "completed" ? theme.colors.statusSuccess : t.status === "blocked" ? theme.colors.statusWarning : t.status === "working" ? theme.colors.accent : theme.colors.foregroundMuted}
+                  onEvidence={t.evidence ? () => setEvidenceDetail({ title: t.title, text: t.evidence! }) : undefined}>
+                  {t.blocker ? <Text style={{ color: theme.colors.statusWarning }}>{t.blocker}</Text> : null}
+                  {canEditChecklist && t.status === "pending" && !t.evidence ? <>
                     {button("Edit task", () => openWorkEditor({ operation: "edit_task", value: pendingTaskSchema.parse(t) }))}
                     {button("Remove task", () => openWorkEditor({ operation: "remove_task", value: t.id }))}
                   </> : null}
-                </View>
+                </MissionEntry>
               ))}
+              </MissionSection>
+              <MissionSection key="metadata" title="Metadata" theme={theme}>
+                <Text style={muted}>{item.id}</Text>
+                <Text style={muted}>Revision {item.revision}</Text>
+              </MissionSection>
             </View>
           ) : null}
-          {agentId && typeof boundWork === "string"
+          {agentId && item && boundWork === item.id
             ? button(
                 "Clear agent Work Item",
                 () =>
@@ -824,7 +861,7 @@ export function TeamPanel(
                           onPress={() => {
                             if (!catalogProvider) return;
                             change(active.role, { provider: catalogProvider, model: model.id,
-                              ...(fixedPolicy ? { ...fixedPolicy, ...(active.role === "orchestrator" && catalogProvider !== "opencode" ? { modeId: undefined } : {}) } :
+                              ...(fixedPolicy ? { ...defaultRolePolicy(active.role, catalogProvider), ...(active.role === "orchestrator" && catalogProvider !== "opencode" ? { modeId: undefined } : {}) } :
                                 active.provider !== catalogProvider ? { modeId: requiredMode ?? (managedPrimary && catalogProvider === "ramblings-opencode-primary" ? "build" : undefined) } : {}) });
                             setModelPicker(false);
                           }} style={{ padding: 8, gap: 3, borderRadius: 5, backgroundColor: displayedProvider === catalogProvider && active.model === model.id ? theme.colors.surface2 : theme.colors.surface0 }}>
@@ -967,7 +1004,7 @@ export function TeamPanel(
           </View>
           <Text style={muted}>{saveKind === "named" ? (saveToProject ? "Available in this project." : "Available across projects.") : saveToProject ? "Only this project uses this configuration." : "Updates the shared default configuration for projects without an override."}</Text>
           {saveKind === "current" ? <>
-          {accessUpdates.length ? <Text style={muted}>Role access will be applied automatically to: {accessUpdates.map(node => node.role).join(", ")}. Existing OpenCode models are retained through the dedicated provider.</Text> : null}
+          {accessUpdates.length ? <Text style={muted}>Role access will be applied automatically to: {accessUpdates.map(node => node.role).join(", ")}. Selected models are retained through their dedicated provider.</Text> : null}
           {incompatibleAccess.map(node => <View key={node.role}>
             <Text style={{ color: theme.colors.statusWarning }}>{node.role} requires a supported harness.</Text>
             {button(`Choose model for ${node.role}`, () => { setShowSave(false); setEditorDraft(draft); setEditing(node.role); setFilter(""); })}
@@ -995,13 +1032,48 @@ export function TeamPanel(
           {button("Close preview", () => setPreview(""))}
         </Modal.Content>
       </Modal>
+      <Modal title="Evidence" open={!!evidenceDetail} onOpenChange={open => { if (!open) setEvidenceDetail(null); }}>
+        <Modal.Content>
+          <Text style={{ ...text, fontWeight: "600" }}>{evidenceDetail?.title}</Text>
+          <Text selectable style={muted}>{evidenceDetail?.text}</Text>
+          {button("Close", () => setEvidenceDetail(null))}
+        </Modal.Content>
+      </Modal>
+      <Modal title="Review Mission" open={!!launchReview} onOpenChange={open => { if (!open && !launch.isPending) setLaunchReview(null); }}>
+        <Modal.Content>
+          {launchReview ? <>
+            <Text style={{ ...text, fontSize: 18, fontWeight: "600" }}>{launchReview.title}</Text>
+            <Text style={muted}>1. Work Item · {boundWork === launchReview.id ? "Bound" : "Will be linked to the current agent"}</Text>
+            <Text style={muted}>2. Mission · {launchReview.mission?.proposal ? "Review and confirm" : "Confirmed"}</Text>
+            {(() => {
+              const objective = launchReview.mission?.proposal ?? launchReview.mission?.confirmed?.at(-1);
+              return objective ? <View style={{ gap: 8 }}>
+                <Text style={text}>{objective.objective}</Text>
+                {([["Constraints", objective.constraints], ["Non-goals", objective.non_goals], ["Decisions", objective.decisions]] as const).map(([label, values]) => values?.length ? <View key={label} style={{ gap: 3 }}>
+                  <Text style={{ ...text, fontWeight: "600" }}>{label}</Text>
+                  {values.map((value, index) => <Text key={index} style={text}>• {value}</Text>)}
+                </View> : null)}
+                <Text style={{ ...text, fontWeight: "600" }}>Acceptance criteria</Text>
+                {objective.acceptance.map(criterion => <Text key={criterion.id} style={text}>{criterion.id} · {criterion.text}</Text>)}
+              </View> : null;
+            })()}
+            <Text style={muted}>3. Execution · {preference.data ? "Automatic continuation enabled" : "One turn at a time"}</Text>
+            {launchReview.mission?.proposal ? <Text style={muted}>Confirming replaces the current objective and clears previous acceptance evidence. Execution requires a separate Start.</Text> : null}
+            {launchError ? <Text style={{ color: theme.colors.statusDanger }}>{launchError}</Text> : null}
+            {!launchReview.mission?.proposal && executionBlocker ? <Text style={{ color: theme.colors.statusWarning }}>{executionBlocker}</Text> : null}
+            {button(launch.isPending ? "Please wait…" : launchReview.mission?.proposal ? "Confirm Mission" : "Start Mission", () => launch.mutate(launchReview.mission?.proposal ? "confirm" : "start"), launch.isPending || agentStatus !== "idle" || missionRun?.status === "running" || !!missionRun?.cleanupPending || (!launchReview.mission?.proposal && !!executionBlocker))}
+            {button("Close", () => setLaunchReview(null), launch.isPending)}
+          </> : null}
+        </Modal.Content>
+      </Modal>
       <Modal title={workEditor?.operation === "propose_mission" ? "Edit Mission proposal" : "Edit pending task"} open={!!workEditor} onOpenChange={open => { if (!open && !editWork.isPending) setWorkEditor(null); }}>
         <Modal.Content>
           <Text style={muted}>Work revision {workEditor?.revision}. Changes require an exact revision match.</Text>
           {workEditor ? <WorkEditorFields editor={workEditor} theme={theme} disabled={editWork.isPending}
             onChange={editor => setWorkEditor(current => current ? { ...editor, workId: current.workId, revision: current.revision } : null)} /> : null}
           {workEditorError ? <Text style={{ color: theme.colors.statusDanger }}>{workEditorError}</Text> : null}
-          {button(editWork.isPending ? "Saving…" : "Save", () => editWork.mutate(), editWork.isPending)}
+          {workEditor && workEditor.operation !== "propose_mission" && executingWork(workEditor.workId) ? <Text style={{ color: theme.colors.statusWarning }}>Pause the Mission and wait for execution to stop before editing tasks.</Text> : null}
+          {button(editWork.isPending ? "Saving…" : "Save", () => editWork.mutate(), editWork.isPending || (!!workEditor && workEditor.operation !== "propose_mission" && executingWork(workEditor.workId)))}
           {button("Cancel", () => setWorkEditor(null), editWork.isPending)}
         </Modal.Content>
       </Modal>

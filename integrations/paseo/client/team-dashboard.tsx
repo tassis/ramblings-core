@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { PanResponder, Pressable, Text, View } from "react-native";
+import { AccessibilityInfo, Animated, Easing, PanResponder, Pressable, Text, View } from "react-native";
 import { useAgent, useAgents, type AgentRef, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { ProviderIcon, Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { missionRunSchema, missionRunKey, roleKey, retiredExecutionKey } from "../shared/contract";
-import { layoutTeam, type GraphEdge } from "./team-graph-layout";
+import { layoutTeam, reviewPairs, type GraphEdge } from "./team-graph-layout";
 
-function AgentCard({ agentRef, theme, detailed, openAgent }: { agentRef: AgentRef; theme: PluginTheme; detailed: boolean; openAgent?: (id: string) => void }) {
+function AgentCard({ agentRef, theme, detailed, openAgent, pulse }: { agentRef: AgentRef; theme: PluginTheme; detailed: boolean; openAgent?: (id: string) => void; pulse: Animated.Value }) {
   const agent = useAgent(agentRef);
   if (!agent) return null;
   const { colors } = theme;
@@ -22,7 +22,7 @@ function AgentCard({ agentRef, theme, detailed, openAgent }: { agentRef: AgentRe
     : agent.status === "initializing" ? "Starting" : "Idle";
   const statusColor = agent.attentionReason === "permission" ? colors.statusWarning
     : agent.status === "error" ? colors.statusDanger
-    : agent.status === "running" ? colors.accent
+    : agent.status === "running" ? colors.statusSuccess
     : status === "Completed" || status === "Ready to review" ? colors.statusSuccess : colors.foregroundMuted;
   return (
     <View style={{ flex: 1, position: "relative" }}>
@@ -33,7 +33,13 @@ function AgentCard({ agentRef, theme, detailed, openAgent }: { agentRef: AgentRe
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <ProviderIcon provider={agent.provider} size={16} color={colors.foreground} />
         <Text selectable={false} numberOfLines={1} style={{ flex: 1, fontSize: 10, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase" }}>{typeof role === "string" ? role : "Agent"}</Text>
-        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: statusColor }} />
+        <View style={{ width: 14, height: 14, alignItems: "center", justifyContent: "center" }}>
+          {status === "Running" ? <Animated.View pointerEvents="none" style={{ position: "absolute", width: 14, height: 14, borderRadius: 7, backgroundColor: statusColor,
+            opacity: pulse.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0.5, 0.12, 0.5] }),
+            transform: [{ scale: pulse.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1.1, 1.65, 1.1] }) }] }} /> : null}
+          <Animated.View style={{ width: status === "Running" ? 10 : 7, height: status === "Running" ? 10 : 7, borderRadius: 5, backgroundColor: statusColor,
+            opacity: status === "Running" ? pulse.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 0.65, 1] }) : 1 }} />
+        </View>
       </View>
       <Text selectable={false} numberOfLines={1} style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>{agent.title ?? agent.id.slice(0, 8)}</Text>
       <Text selectable={false} numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{agent.model ?? agent.provider}</Text>
@@ -61,6 +67,7 @@ export function TeamDashboard({ workspaceId, rootAgentId, linkedExecutionId, lin
     onPanResponderMove: (_, gesture) => setPan({ x: origin.current.x + gesture.dx, y: origin.current.y + gesture.dy }),
   }), []);
   const groups = useAgents({ hosts: [host.id], where: agent => (agent.workspaceId === workspaceId || agent.workspaceId === linkedWorkspaceId) && !agent.background && !agent.metadata[retiredExecutionKey] && (showClosed || agent.status !== "closed"), orderBy: "createdAt", groupBy: agent => agent.parentAgentId ?? "" });
+  const runningAgents = useAgents({ hosts: [host.id], where: agent => (agent.workspaceId === workspaceId || agent.workspaceId === linkedWorkspaceId) && !agent.background && !agent.metadata[retiredExecutionKey] && agent.status === "running" && agent.attentionReason !== "permission" });
   const roleGroups = useAgents({ hosts: [host.id], where: agent => (agent.workspaceId === workspaceId || agent.workspaceId === linkedWorkspaceId) && !agent.background && (showClosed || agent.status !== "closed") && typeof agent.metadata[roleKey] === "string", groupBy: agent => String(agent.metadata[roleKey]) });
   const allChildren = new Map(groups.map(group => [group.key, group.items]));
   const included = new Set<string>();
@@ -74,11 +81,36 @@ export function TeamDashboard({ workspaceId, rootAgentId, linkedExecutionId, lin
   if (linkedExecutionId) includeBranch(linkedExecutionId);
   for (const ref of roleGroups.find(group => group.key === "conductor")?.items ?? []) included.delete(ref.id);
   const agents = groups.flatMap(group => group.items).filter(ref => included.has(ref.id));
+  const runningIds = new Set(runningAgents.map(ref => ref.id).filter(id => included.has(id)));
+  const hasRunning = runningIds.size > 0;
+  const pulse = useRef(new Animated.Value(0)).current;
+  const [reducedMotion, setReducedMotion] = useState(false);
+  useEffect(() => {
+    let mounted = true;
+    void AccessibilityInfo.isReduceMotionEnabled().then(value => { if (mounted) setReducedMotion(value); }).catch(() => {});
+    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", setReducedMotion);
+    return () => { mounted = false; subscription.remove(); };
+  }, []);
+  useEffect(() => {
+    pulse.setValue(0);
+    if (!hasRunning || reducedMotion) return;
+    const animation = Animated.loop(Animated.timing(pulse, {
+      toValue: 1, duration: 1800, easing: Easing.linear, useNativeDriver: layout.platform !== "web", isInteraction: false,
+    }));
+    animation.start();
+    return () => animation.stop();
+  }, [hasRunning, reducedMotion, pulse, layout.platform]);
   const edges: GraphEdge[] = [];
   for (const group of groups) if (included.has(group.key)) for (const child of group.items) if (included.has(child.id)) edges.push({ from: group.key, to: child.id, waiting: false });
+  const roles = new Map(roleGroups.flatMap(group => group.items.map(ref => [ref.id, group.key] as const)));
+  const pairs = reviewPairs(edges.map(edge => ({ id: edge.to, parent: edge.from, role: roles.get(edge.to) ?? "" })));
+  const pairRoles = new Map(pairs.flatMap(pair => [[pair.implementer, 0], [pair.reviewer, 1]] as const));
   const dimensions = { width: detailed ? 208 : 164, height: 104 };
   const nodes = agents.map(ref => ({ id: ref.id, ...dimensions }));
-  const graph = layoutTeam(nodes, edges);
+  // Keep the review pair adjacent in the sibling order without adding a
+  // dependency cycle to the native delegation graph.
+  const orderedEdges = [...edges].sort((a, b) => (pairRoles.get(a.to) ?? 2) - (pairRoles.get(b.to) ?? 2));
+  const graph = layoutTeam(nodes, orderedEdges);
   const fitZoom = Math.max(0.15, Math.min(1,
     canvasWidth > 0 && graph.width > 0 ? canvasWidth / graph.width : 1,
     canvasHeight > 0 && graph.height > 0 ? canvasHeight / graph.height : 1));
@@ -131,11 +163,12 @@ export function TeamDashboard({ workspaceId, rootAgentId, linkedExecutionId, lin
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: 6, marginLeft: "auto", maxWidth: "100%", flexShrink: 1 }}>
           <Text selectable={false} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{agents.length} sessions</Text>
-          {[["Running", colors.accent], ["Permission", colors.statusWarning], ["Completed", colors.statusSuccess], ["Error", colors.statusDanger]].map(([label, color]) => <View key={label} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color }} />
+          {[["Running", colors.statusSuccess], ["Permission", colors.statusWarning], ["Completed", colors.statusSuccess], ["Error", colors.statusDanger]].map(([label, color]) => <View key={label} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <Animated.View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color, opacity: label === "Running" && hasRunning ? pulse.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 0.3, 1] }) : 1 }} />
             <Text selectable={false} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
           </View>)}
           <Text selectable={false} style={{ color: colors.foregroundMuted, fontSize: 10 }}>Solid: delegated</Text>
+          {pairs.length ? <Text selectable={false} style={{ color: colors.accent, fontSize: 10 }}>Dashed: review pair</Text> : null}
         </View>
       </View>
       {hasNodes ? <View ref={canvas} {...drag.panHandlers} style={{ flex: 1, minHeight: 100, overflow: "hidden", backgroundColor: colors.surface1, borderRadius: 10, borderWidth: 1, borderColor: colors.border }} onLayout={event => {
@@ -151,14 +184,32 @@ export function TeamDashboard({ workspaceId, rootAgentId, linkedExecutionId, lin
             const from = graph.positions.get(edge.from), to = graph.positions.get(edge.to);
             if (!from || !to) return null;
             const x1 = from.left + from.width, x2 = to.left, y1 = from.top + from.height / 2, y2 = to.top + to.height / 2, middle = (x1 + x2) / 2;
-            const border = { position: "absolute" as const, borderColor: edge.waiting ? colors.foregroundMuted : colors.accent, borderStyle: edge.waiting ? "dashed" as const : "solid" as const, opacity: edge.waiting ? 0.65 : 0.85 };
+            const active = runningIds.has(edge.to);
+            const border = { position: "absolute" as const, borderColor: active ? colors.statusSuccess : colors.foregroundMuted, borderStyle: edge.waiting ? "dashed" as const : "solid" as const, opacity: active ? 1 : 0.55 };
             return <View key={`${edge.from}:${edge.to}`} pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}>
               <View style={{ ...border, left: Math.min(x1, middle), top: y1, width: Math.abs(middle - x1), borderTopWidth: 1 }} />
               <View style={{ ...border, left: middle, top: Math.min(y1, y2), height: Math.abs(y2 - y1), borderLeftWidth: 1 }} />
               <View style={{ ...border, left: Math.min(middle, x2), top: y2, width: Math.abs(x2 - middle), borderTopWidth: 1 }} />
+              {active && !reducedMotion ? <Animated.View style={{ position: "absolute", left: -4, top: -4, width: 8, height: 8, borderRadius: 4, backgroundColor: colors.statusSuccess, borderWidth: 1, borderColor: colors.foreground,
+                transform: [
+                  { translateX: pulse.interpolate({ inputRange: [0, 1 / 3, 2 / 3, 1], outputRange: [x1, middle, middle, x2] }) },
+                  { translateY: pulse.interpolate({ inputRange: [0, 1 / 3, 2 / 3, 1], outputRange: [y1, y1, y2, y2] }) },
+                ] }} /> : null}
             </View>;
           })}
-          {agents.map(ref => <View key={ref.key} style={{ position: "absolute", ...graph.positions.get(ref.id)! }}><AgentCard agentRef={ref} theme={theme} detailed={detailed} openAgent={openAgent} /></View>)}
+          {pairs.map(pair => {
+            const implementer = graph.positions.get(pair.implementer);
+            const reviewer = graph.positions.get(pair.reviewer);
+            if (!implementer || !reviewer) return null;
+            const top = Math.min(implementer.top + implementer.height / 2, reviewer.top + reviewer.height / 2);
+            const bottom = Math.max(implementer.top + implementer.height / 2, reviewer.top + reviewer.height / 2);
+            const x = Math.max(implementer.left + implementer.width, reviewer.left + reviewer.width) + 8;
+            return <View key={`review:${pair.implementer}:${pair.reviewer}`} pointerEvents="none" style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}>
+              {[implementer, reviewer].map((node, index) => <View key={index} style={{ position: "absolute", left: node.left + node.width, top: node.top + node.height / 2, width: x - node.left - node.width, borderTopWidth: 1, borderColor: colors.accent, borderStyle: "dashed" }} />)}
+              <View style={{ position: "absolute", left: x, top, height: bottom - top, borderLeftWidth: 1, borderColor: colors.accent, borderStyle: "dashed" }} />
+            </View>;
+          })}
+          {agents.map(ref => <View key={ref.key} style={{ position: "absolute", ...graph.positions.get(ref.id)! }}><AgentCard agentRef={ref} theme={theme} detailed={detailed} openAgent={openAgent} pulse={pulse} /></View>)}
         </View>
         <View style={{ position: "absolute", right: 10, bottom: 10, flexDirection: "row", alignItems: "center", gap: 4, padding: 4, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border, borderRadius: 8, elevation: 3 }}>
           {toggle("−", false, () => changeZoom(-0.1))}

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { checkPrimaryPolicy, checkWorkerPolicy, nativeWorkerOptions, requireExplicitWorkerPolicy, roleLaunchWrap } from "../server/permissions";
 import { defaultRolePolicy, primaryDisabledTools, roleCapabilities, type RoleNode } from "../shared/contract";
+import { workerGuardSource } from "../server/worker-guard";
 
 test("isolated worker policies fail closed without dedicated provider and host launcher", async () => {
   const node: RoleNode = {
@@ -122,4 +123,61 @@ test("managed primary and OMP approval policies reject incomplete native control
   const worker: RoleNode = { role: "librarian", provider: "worker", model: "model", skills: [], permissionPolicy: "approval-gated", modeId: "ask" };
   await checkWorkerPolicy(worker, "/project", paseo);
   await assert.rejects(checkWorkerPolicy({ ...worker, modeId: "full" }, "/project", paseo), /Always Ask/);
+});
+
+test("Pi and OMP worker guards restrict tool exposure and gate command requests", async () => {
+  for (const harness of ["pi", "omp"] as const) {
+    for (const readOnly of [true, false]) {
+      const source = workerGuardSource(harness, readOnly);
+      const { default: register } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+      const handlers = new Map<string, (...args: any[]) => Promise<any>>();
+      let tools = ["read", "grep", "edit", "write", "bash", "execute", "custom_tool"];
+      register({
+        on: (event: string, handler: (...args: any[]) => Promise<any>) => handlers.set(event, handler),
+        getActiveTools: () => tools,
+        setActiveTools: (active: string[]) => { tools = active; },
+      });
+      await handlers.get("before_agent_start")!();
+      assert.deepEqual(tools, readOnly ? ["read", "grep"] : ["read", "grep", "edit", "write", "bash"]);
+      const call = handlers.get("tool_call")!;
+      const context = { hasUI: true, ui: { confirm: async () => false } };
+      assert.equal(await call({ toolName: "read" }, context), undefined);
+      assert.equal((await call({ toolName: "custom_tool" }, context)).block, true);
+      assert.equal((await call({ toolName: "execute" }, context)).block, true);
+      for (const toolName of ["edit", "write"]) {
+        const result = await call({ toolName }, context);
+        assert.equal(result?.block ?? false, readOnly);
+      }
+      const bash = { toolName: "bash", input: { command: "pwd" } };
+      const result = await call(bash, context);
+      assert.equal(result?.block ?? false, readOnly || harness === "pi");
+      if (!readOnly && harness === "pi") {
+        assert.equal((await call(bash, { hasUI: false })).block, true);
+        assert.equal(await call(bash, { hasUI: true, ui: { confirm: async () => true } }), undefined);
+      }
+    }
+  }
+  assert.equal(defaultRolePolicy("implementer", "omp").modeId, "write");
+  assert.equal(defaultRolePolicy("reviewer", "omp").modeId, "ask");
+  assert.equal(defaultRolePolicy("implementer", "pi").modeId, undefined);
+  assert.equal(defaultRolePolicy("reviewer", "pi").modeId, undefined);
+});
+
+test("managed discussion guard retains only drafting and advisory tools alongside reads", async () => {
+  const source = workerGuardSource("omp", true, true);
+  const { default: register } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+  const handlers = new Map<string, (...args: any[]) => Promise<any>>();
+  let tools = ["read", "write", "bash", "paseo_create_agent", "ramblings_draft_work"];
+  register({
+    on: (event: string, handler: (...args: any[]) => Promise<any>) => handlers.set(event, handler),
+    getActiveTools: () => tools,
+    getAllTools: () => [...tools, "ramblings_create_collaborator"].map(name => ({ name })),
+    setActiveTools: (active: string[]) => { tools = active; },
+  });
+  await handlers.get("before_agent_start")!();
+  assert.deepEqual(tools, ["read", "ramblings_draft_work", "ramblings_create_collaborator"]);
+  const call = handlers.get("tool_call")!;
+  for (const toolName of ["write", "bash", "paseo_create_agent", "ramblings_pause_mission"])
+    assert.equal((await call({ toolName }, {})).block, true);
+  assert.equal(await call({ toolName: "ramblings_draft_work" }, {}), undefined);
 });

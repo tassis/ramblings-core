@@ -78,7 +78,7 @@ function validateTeam(nodes: RoleNode[]): RoleNode[] {
 // edited entries. Saved portable copies are still readable for migration.
 export function normalizeRoleAccessChanges(nodes: RoleNode[], previous: RoleNode[]) {
   const changed = new Set(changedBuiltInRoles(nodes, previous).map(node => node.role));
-  return nodes.map(node => changed.has(node.role) ? { ...node, ...defaultRolePolicy(node.role) } : node);
+  return nodes.map(node => changed.has(node.role) ? { ...node, ...defaultRolePolicy(node.role, node.provider) } : node);
 }
 
 function writeTeamFile(file: string, value: unknown, createOnly = false) {
@@ -109,13 +109,26 @@ const projectTeamSchema = z.object({
   name: z.string(),
   nodes: teamSchema,
 });
-function projectIdentity(cwd: string) {
+export function projectIdentity(cwd: string) {
   return projectTeamSchema
     .pick({ id: true, name: true })
     .parse(core(["project", "resolve", "--project", cwd], cwd));
 }
 function projectTeamDirectory() {
   return join(dirname(configPath()), "projects");
+}
+export function missionPreference(cwd: string, enabled?: boolean): boolean {
+  const file = join(dirname(configPath()), "execution", projectIdentity(cwd).id + ".json");
+  if (enabled !== undefined) {
+    writeTeamFile(file, enabled);
+    return enabled;
+  }
+  try {
+    return z.boolean().parse(JSON.parse(readFileSync(file, "utf8")));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }
 export function readProjectTeam(cwd: string) {
   const project = projectIdentity(cwd);

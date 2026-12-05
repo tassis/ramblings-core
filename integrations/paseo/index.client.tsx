@@ -14,7 +14,6 @@ import {
   workKey,
   supportedProviders,
   projectTeamKey,
-  projectTeamsRpc,
   preparePrimaryProviderRpc,
 } from "./shared/contract";
 import { TeamPanel } from "./client/panel";
@@ -22,7 +21,6 @@ import { TeamPanel } from "./client/panel";
 function RolePicker({ theme, host }: PluginComposerItemProps) {
   const composer = useComposer();
   const rpc = useRpc(teamRpc);
-  const rpcProjects = useRpc(projectTeamsRpc);
   const rpcPreparePrimary = useRpc(preparePrimaryProviderRpc);
   const team = useQuery({
     queryKey: ["ramblings-team", host.id],
@@ -30,14 +28,6 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
   });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const selectedProject = composer.agent.metadata[projectTeamKey];
-  const projectId =
-    typeof selectedProject === "string" ? selectedProject : "user";
-  const projects = useQuery({
-    queryKey: ["ramblings-project-teams", host.id],
-    queryFn: () => rpcProjects({}),
-    enabled: composer.context !== "agent",
-  });
   const current = composer.agent.metadata[roleKey];
   if (composer.context === "agent")
     return typeof current === "string" ? (
@@ -46,43 +36,9 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
       </Text>
     ) : null;
   const nodes =
-    (projectId === "user"
-      ? team.data?.nodes
-      : projects.data?.find((p) => p.id === projectId)?.nodes
-    )?.filter((n) => n.role !== "conductor" && n.model && (supportedProviders.includes(n.provider) || (n.permissionPolicy && n.permissionPolicy !== "native"))) ?? [];
+    team.data?.nodes.filter((n) => n.role !== "conductor" && n.model && (supportedProviders.includes(n.provider) || (n.permissionPolicy && n.permissionPolicy !== "native"))) ?? [];
   return (
     <View>
-      {!!projects.data?.length && (
-        <Select
-          title="Ramblings team"
-          icon="Users"
-          value={projectId}
-          disabled={busy}
-          options={[
-            { value: "user", label: "User team" },
-            ...projects.data.map((p) => ({
-              value: p.id,
-              label: p.name,
-              description: p.id.slice(0, 8),
-            })),
-          ]}
-          onValueChange={async ({ value }) => {
-            setBusy(true);
-            setError("");
-            try {
-              await composer.setMetadata({
-                [roleKey]: null,
-                [workKey]: null,
-                [projectTeamKey]: value === "user" ? null : value,
-              });
-            } catch (e) {
-              setError(String(e));
-            } finally {
-              setBusy(false);
-            }
-          }}
-        />
-      )}
       <Select
         title="Ramblings role"
         icon="Users"
@@ -90,7 +46,7 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
         disabled={busy}
         options={[
           { value: "none", label: "None" },
-          { value: "conductor", label: "Conductor", description: "Discussion and Mission drafting; OpenCode uses managed Plan mode" },
+          { value: "conductor", label: "Conductor", description: "Discussion and Mission drafting with managed role access" },
           ...nodes.map((n) => ({
             value: n.role,
             label: n.role,
@@ -102,25 +58,27 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
           setError("");
           try {
             if (value === "none") {
-              await composer.setMetadata({ [roleKey]: null, [workKey]: null });
+              await composer.setMetadata({ [roleKey]: null, [workKey]: null, [projectTeamKey]: null });
               return;
             }
             if (value === "conductor") {
               const provider = composer.agent.provider;
-              if (provider === "opencode" || provider === "ramblings-opencode-worker" || provider === "ramblings-opencode-primary") {
+              const base = provider?.replace(/^ramblings-(opencode|omp|pi)-(worker|primary)$/, "$1");
+              if (base === "pi") throw new Error("Pi Conductor is not yet supported: direct Ramblings tool exposure is unverified. Pi remains available for workers.");
+              if (base === "opencode" || base === "omp") {
                 const model = composer.agent.model;
-                const primary = await rpcPreparePrimary({ provider: "opencode" });
+                const primary = await rpcPreparePrimary({ provider: base });
                 if (provider !== primary) {
                   await composer.setProvider(primary);
                   if (model) await composer.setModel(model);
                 }
-                await composer.setMode("plan");
+                await composer.setMode(base === "opencode" ? "plan" : "ask");
               } else if (!provider || (!supportedProviders.includes(provider) && !/^ramblings-(codex|omp|pi|claude)-primary$/.test(provider)))
                 throw new Error("Choose a supported provider for Conductor first");
               await composer.setMetadata({
                 [roleKey]: "conductor",
                 [workKey]: null,
-                [projectTeamKey]: projectId === "user" ? null : projectId,
+                [projectTeamKey]: null,
               });
               return;
             }
@@ -132,7 +90,7 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
             await composer.setModel(node.model);
             await composer.setMetadata({
               [roleKey]: node.role,
-              [projectTeamKey]: projectId === "user" ? null : projectId,
+              [projectTeamKey]: null,
             });
           } catch (e) {
             setError(String(e));

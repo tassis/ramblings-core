@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { missionStartBlocker, missionStatus, orderedMissions, type MissionWork } from "../shared/mission-state";
+import type { MissionRun } from "../shared/contract";
+
+const objective = { objective: "Review a reference", acceptance: [{ id: "A1", text: "Reference reviewed" }] };
+const work: MissionWork = {
+  id: "work", title: "Review", status: "active", revision: 3,
+  mission: { confirmed: [objective] },
+};
+const run: MissionRun = { id: "run", workId: work.id, status: "running", revision: 3, unchangedTurns: 0 };
+
+test("Mission list prioritizes running and unfinished work, newest first within each group", () => {
+  const items = [
+    { ...work, id: "closed", status: "completed", created_at: "2026-12-05T12:00:00Z" },
+    { ...work, id: "older", created_at: "2026-12-05T09:00:00Z" },
+    { ...work, id: "newer", status: "draft", created_at: "2026-12-05T11:00:00Z" },
+    { ...work, created_at: "2026-12-05T08:00:00Z" },
+  ];
+  assert.deepEqual(orderedMissions(items, run).map(entry => entry.work.id), ["work", "newer", "older", "closed"]);
+  assert.equal(items[0].id, "closed");
+});
+
+test("Mission readiness distinguishes proposals, terminal items and matching execution", () => {
+  assert.equal(missionStatus(work), "Ready");
+  assert.equal(missionStartBlocker(work), undefined);
+  assert.equal(missionStatus({ ...work, status: "draft" }), "Draft");
+  assert.equal(missionStatus({ ...work, mission: { ...work.mission, proposal: objective } }), "Needs discussion");
+  assert.equal(missionStatus(work, { ...run, workId: "other" }), "Ready");
+  assert.equal(missionStatus(work, run), "Running");
+  assert.equal(missionStatus(work, { ...run, status: "paused" }), "Paused");
+  assert.equal(missionStatus(work, { ...run, status: "cancelled" }), "Cancelled");
+  for (const status of ["completed", "archived"]) {
+    const terminal = { ...work, status };
+    assert.ok(missionStartBlocker(terminal));
+    assert.notEqual(missionStatus(terminal, run), "Running");
+  }
+});
+
+test("Blocked remaining tasks prevent start, but independent pending tasks remain actionable", () => {
+  const blocked = { ...work, checklist: [{ id: "T1", title: "Blocked task", status: "blocked" }] };
+  assert.equal(missionStatus(blocked), "Blocked");
+  assert.ok(missionStartBlocker(blocked));
+  const actionable = { ...blocked, checklist: [...blocked.checklist, { id: "T2", title: "Independent task", status: "pending" }] };
+  assert.equal(missionStatus(actionable), "Ready");
+  assert.equal(missionStartBlocker(actionable), undefined);
+});

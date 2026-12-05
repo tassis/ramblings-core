@@ -1,6 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { layoutTeam } from "../client/team-graph-layout";
+import { layoutTeam, reviewPairs } from "../client/team-graph-layout";
+
+test("Review pairs link unambiguous siblings and never cross teams", () => {
+  const children = [
+    { id: "implementer", role: "implementer", parent: "lead" },
+    { id: "reviewer", role: "reviewer", parent: "lead" },
+    { id: "other", role: "reviewer", parent: "other-lead" },
+  ];
+  assert.deepEqual(reviewPairs(children), [{ implementer: "implementer", reviewer: "reviewer" }]);
+  assert.deepEqual(reviewPairs([...children, { id: "duplicate", role: "reviewer", parent: "lead" }]), []);
+});
 
 test("Dagre places native and waiting branches left to right without overlap", () => {
   const nodes = ["orchestrator", "explorer-1", "explorer-2", "reviewer", "waiting:implementer", "orphan"].map(id => ({ id, width: 200, height: 104 }));

@@ -36,19 +36,43 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
         if (JSON.stringify(node) !== JSON.stringify(advertisedTeam.find(member => member.role === role)))
           throw new Error("Collaborator configuration changed; reopen the parent session to refresh its team");
         const deployed = z.record(z.string(), z.string()).safeParse(current.metadata?.[deployedRolesKey]).data;
-        if (parentRole === "orchestrator" && deployed?.[role]) {
-          const handle = paseo.agents.ref(deployed[role]);
-          const candidate = (await handle.refresh())?.agent;
-          if (candidate && !candidate.archivedAt && candidate.status === "idle" && !candidate.pendingPermissions.length &&
+        let collaboratorId = deployed?.[role];
+        if (parentRole === "orchestrator" && !collaboratorId) {
+          let cursor: string | undefined;
+          do {
+            const page = await paseo.agents.list({ filter: { labels: { "paseo.parent-agent-id": current.id } }, page: { limit: 100, cursor } });
+            const candidate = page.entries.find(({ agent: child }) =>
+              !child.archivedAt && child.workspaceId === current.workspaceId && child.cwd === current.cwd &&
+              child.metadata?.[roleKey] === role &&
+              JSON.stringify(child.metadata?.[roleConfigKey]) === JSON.stringify(node) &&
+              (child.metadata?.[projectTeamKey] ?? null) === (projectTeam ?? null));
+            collaboratorId = candidate?.agent.id;
+            cursor = page.pageInfo.nextCursor ?? undefined;
+          } while (!collaboratorId && cursor);
+        }
+        if (parentRole === "orchestrator" && collaboratorId) {
+          const handle = paseo.agents.ref(collaboratorId);
+          let candidate = (await handle.refresh())?.agent;
+          const matches = (candidate: typeof current) =>
+              !candidate.archivedAt && !candidate.pendingPermissions.length && !candidate.backgroundWork?.count &&
               candidate.workspaceId === current.workspaceId &&
+              candidate.cwd === current.cwd &&
+              candidate.labels?.["paseo.parent-agent-id"] === current.id &&
+              (candidate.metadata?.[projectTeamKey] ?? null) === (projectTeam ?? null) &&
               matchesNativeWorkerOptions(expectedOptions, candidate.options) &&
               (!node.modeId || candidate.currentModeId === node.modeId) &&
-              JSON.stringify(candidate.metadata?.[roleConfigKey]) === JSON.stringify(node)) {
+              JSON.stringify(candidate.metadata?.[roleConfigKey]) === JSON.stringify(node);
+          if (candidate && !candidate.archivedAt) {
+            if (!matches(candidate)) throw new Error("Deployed collaborator configuration changed; deploy a new team");
+            if (candidate.status === "closed") candidate = (await handle.reload())?.agent;
+            if (!candidate || candidate.status !== "idle" || !matches(candidate))
+              throw new Error("Wait for the deployed collaborator to become idle");
             const queue = await handle.queue.list();
-            if (!queue.held && !queue.items.length) {
-              await handle.send(assignment, { activeTurnBehavior: "queue" });
-              return { text: `Native collaborator ${handle.id} assigned as ${node.role}.`, structuredContent: { agentId: handle.id, role: node.role } };
-            }
+            if (queue.held || queue.items.length) throw new Error("Resolve the deployed collaborator queue first");
+            if (deployed?.[role] !== handle.id)
+              await parent.setMetadata({ [deployedRolesKey]: { ...deployed, [role]: handle.id } });
+            await handle.send(assignment, { activeTurnBehavior: "queue" });
+            return { text: `Native collaborator ${handle.id} assigned as ${node.role}.`, structuredContent: { agentId: handle.id, role: node.role } };
           }
         }
         const child = await paseo.agents.create({
@@ -63,6 +87,8 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
           },
           prompt: assignment,
         });
+        if (parentRole === "orchestrator")
+          await parent.setMetadata({ [deployedRolesKey]: { ...deployed, [role]: child.id } });
         return { text: `Native collaborator ${child.id} created for ${node.role}.`, structuredContent: { agentId: child.id, role: node.role } };
       } catch (error) {
         return { isError: true, text: String(error) };

@@ -26,6 +26,7 @@ import {
   primaryDisabledTools,
   supportedProviders,
   changedBuiltInRoles,
+  defaultRolePolicy,
   type RoleNode,
 } from "./shared/contract";
 import {
@@ -103,7 +104,11 @@ export default function contribute(server: PluginServerContext) {
         if (original.provider !== "opencode") node.modeId = original.modeId;
         continue;
       }
-      if (["opencode", "ramblings-opencode-worker", "ramblings-opencode-primary"].includes(node.provider)) {
+      const base = node.provider.replace(/^ramblings-(opencode|omp|pi)-(primary|worker)$/, "$1");
+      if (["opencode", "omp", "pi"].includes(base) && node.permissionPolicy?.startsWith("known-tool-")) {
+        node.provider = await prepareRestricted(base, paseo);
+        Object.assign(node, defaultRolePolicy(node.role, base));
+      } else if (["opencode", "ramblings-opencode-worker", "ramblings-opencode-primary"].includes(node.provider)) {
         node.provider = node.permissionPolicy === "managed-orchestration"
           ? await preparePrimary("opencode", paseo)
           : await prepareRestricted("opencode", paseo);
@@ -112,8 +117,9 @@ export default function contribute(server: PluginServerContext) {
       } else if (node.provider && node.permissionPolicy?.startsWith("known-tool-")) {
         const { config } = await paseo.config.get();
         const profile = config.providers[node.provider];
-        if (profile?.extends !== "opencode" || profile.paseoTools?.enabled !== false)
-          throw new Error(`${node.role} requires OpenCode for its fixed role access; select an OpenCode model`);
+        if (typeof profile?.extends !== "string" || !["opencode", "omp", "pi"].includes(profile.extends) || profile.paseoTools?.enabled !== false)
+          throw new Error(`${node.role} requires a supported worker harness for its fixed role access`);
+        Object.assign(node, defaultRolePolicy(node.role, profile.extends));
       }
     }
     return normalized;
@@ -130,6 +136,8 @@ export default function contribute(server: PluginServerContext) {
         return { status: "configured" as const, detail: "Primary profile disables unrestricted Paseo mutations; native harness permissions still apply." };
       const options = await nativeWorkerOptions(node, cwd, paseo);
       const wrap = await roleLaunchWrap(node, cwd, paseo);
+      if (options && wrap && node.permissionPolicy?.startsWith("known-tool-"))
+        return { status: "configured" as const, detail: "Native worker guard and disabled Paseo host tools configured. This restricts model tool calls, not operating-system access." };
       if (options) return { status: "configured" as const, detail: node.permissionPolicy?.startsWith("known-tool-")
         ? "Known OpenCode tools are restricted. Unlisted extensions are not covered; this is not host isolation."
         : "Native restricted provider options and disabled Paseo tool catalog are configured. This is not independent host isolation." };
@@ -153,14 +161,14 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.create.before", async ({ request }, context) => {
     const role = request.metadata?.[roleKey];
     if (typeof role !== "string") return;
-    if (role === "conductor" && request.config.provider === "opencode")
-      throw new Error("Select the managed OpenCode Primary provider for a Conductor");
+    if (role === "conductor" && ["opencode", "omp", "pi"].includes(request.config.provider))
+      throw new Error("Select the managed Primary provider for an OpenCode, OMP or Pi Conductor");
     const projectTeam = request.metadata?.[projectTeamKey];
-    const selectedTeam = projectTeam
+    const selectedTeam = projectTeam || role === "conductor"
       ? readProjectTeam(request.config.cwd)
       : undefined;
     if (
-      selectedTeam &&
+      projectTeam && selectedTeam &&
       (selectedTeam.id !== projectTeam || !selectedTeam.overridden)
     )
       throw new Error(
@@ -185,6 +193,7 @@ export default function contribute(server: PluginServerContext) {
     const primaryBase = node.permissionPolicy === "managed-orchestration" ? await checkPrimaryPolicy(node, request.config.cwd, context.paseo) : undefined;
     const discussionOptions = role === "conductor" && primaryBase === "opencode" ? openCodeKnownOptions(true, true) : undefined;
     if (discussionOptions) node.modeId = "plan";
+    if (role === "conductor" && primaryBase === "omp") node.modeId = "ask";
     const options = node.permissionPolicy?.startsWith("restricted-") || node.permissionPolicy?.startsWith("known-tool-")
       ? await nativeWorkerOptions(node, request.config.cwd, context.paseo) : undefined;
     if (node.permissionPolicy && node.permissionPolicy !== "native")
@@ -197,7 +206,7 @@ export default function contribute(server: PluginServerContext) {
         ...(options || discussionOptions ? { providerOptions: options ?? discussionOptions } : {}),
         ...(options || node.permissionPolicy === "approval-gated" ? { toolPolicy: undefined, mcpServers: {} } : {}),
       },
-      metadata: { ...request.metadata, [roleConfigKey]: node },
+      metadata: { ...request.metadata, ...(role === "conductor" ? { [projectTeamKey]: selectedTeam?.overridden ? selectedTeam.id : null } : {}), [roleConfigKey]: node },
     };
   });
   server.addHook("agent.open.before", async ({ request }, context) => {
@@ -206,10 +215,12 @@ export default function contribute(server: PluginServerContext) {
     if (request.purpose === "history") {
       const saved = nodeSchema.safeParse(request.metadata[roleConfigKey]).data;
       if (!saved) return;
-      if (!saved.permissionPolicy || saved.permissionPolicy === "native") return;
+      if (!saved.permissionPolicy || saved.permissionPolicy === "native" || saved.permissionPolicy === "managed-orchestration") return;
       const wrap = await roleLaunchWrap(saved, request.cwd, context.paseo, request.agentId);
       return wrap ? { ...request, wrap } : undefined;
     }
+    if (role === "conductor" && ["omp", "pi"].includes(request.provider))
+      throw new Error("Create a managed Conductor to apply the required discussion access; the previous session remains available in history");
     const saved = request.metadata[roleConfigKey];
     const projectTeam = request.metadata[projectTeamKey];
     const selectedTeam = projectTeam ? readProjectTeam(request.cwd) : undefined;
@@ -239,6 +250,11 @@ export default function contribute(server: PluginServerContext) {
       if (!current || current.currentModeId !== "plan" ||
           !matchesNativeWorkerOptions(openCodeKnownOptions(true, true), current.options))
         throw new Error("Managed Conductor requires Plan mode and its read-only native options; create a new Conductor");
+    }
+    if (role === "conductor" && primaryBase === "omp" && request.reason !== "create") {
+      const current = await findWorkerSnapshot(request.agentId, context.paseo);
+      if (!current || current.currentModeId !== "ask")
+        throw new Error("Managed OMP Conductor requires Always Ask mode; create a new Conductor");
     }
     if (node.permissionPolicy?.startsWith("restricted-") || node.permissionPolicy?.startsWith("known-tool-")) {
       const options = await nativeWorkerOptions(node, request.cwd, context.paseo);

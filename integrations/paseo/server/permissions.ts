@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginLaunchWrap } from "@getpaseo/plugin/server";
 import { primaryDisabledTools, supportedProviders, type RoleNode } from "../shared/contract";
+import { workerGuardWrap } from "./worker-guard";
 
 async function readyProvider(id: string, cwd: string, paseo: PaseoApi) {
   let snapshot = await paseo.providers.snapshot({ cwd });
@@ -70,6 +71,13 @@ export async function nativeWorkerOptions(node: RoleNode, cwd: string, paseo: Pa
   const { base, provider } = await restrictedProvider(node, cwd, paseo);
   if (node.permissionPolicy?.startsWith("known-tool-")) {
     const readOnly = node.permissionPolicy === "known-tool-read-only";
+    if (base === "omp" || base === "pi") {
+      const mode = base === "omp" ? readOnly ? "ask" : "write" : undefined;
+      if (node.modeId !== mode || (mode && !provider.modes?.some(entry => entry.id === mode)))
+        throw new Error(`${base} worker requires its configured role mode`);
+      if (!provider.launchWrap) throw new Error(`${base} worker requires native launch wrapping`);
+      return {};
+    }
     const mode = readOnly ? "plan" : "build";
     if (base !== "opencode" || node.modeId !== mode || !provider.modes?.some(entry => entry.id === mode))
       throw new Error(`Known-tool policy requires an OpenCode worker profile with ${readOnly ? "Plan" : "Build"} mode selected`);
@@ -134,6 +142,23 @@ export function requireExplicitWorkerPolicy(node: RoleNode) {
  */
 export async function roleLaunchWrap(node: RoleNode, cwd: string, paseo: PaseoApi, agentId?: string): Promise<PluginLaunchWrap | undefined> {
   const policy = node.permissionPolicy;
+  if (node.role === "conductor" && policy === "managed-orchestration") {
+    const base = await checkPrimaryPolicy(node, cwd, paseo);
+    if (base === "omp" || base === "pi") {
+      const provider = await readyProvider(node.provider, cwd, paseo);
+      if (!provider?.launchWrap) throw new Error(`${base} Conductor requires native launch wrapping`);
+      return workerGuardWrap(base, true, true);
+    }
+    return undefined;
+  }
+  if (policy?.startsWith("known-tool-")) {
+    const { base, provider } = await restrictedProvider(node, cwd, paseo);
+    if (base === "omp" || base === "pi") {
+      if (!provider.launchWrap) throw new Error(`${base} worker requires native launch wrapping`);
+      return workerGuardWrap(base, policy === "known-tool-read-only");
+    }
+    return undefined;
+  }
   if (!policy?.startsWith("isolated-")) return;
   const { provider } = await restrictedProvider(node, cwd, paseo);
   if (!provider.launchWrap)
