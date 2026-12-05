@@ -5,4 +5,26 @@ description: Evaluate work against acceptance conditions using observable eviden
 
 # Verification
 
-Identify the actual acceptance conditions and important failure modes. Select checks that directly establish the intended behavior, run them, and record results and limitations. Check integration and regressions proportionately. A finished checklist or an unverified collaborator report is not sufficient evidence of success.
+## 1. Verify against the agreed outcome
+
+Read the current mission and relevant design decisions. Identify the actual acceptance conditions and important failure modes. Choose checks that exercise normal entry points and directly establish the behavior.
+
+## 2. Gather evidence
+
+- Run relevant tests, integration checks or manual checks. Inspect resulting state where it matters.
+- Distinguish observed results from assumptions and unavailable checks.
+- Do not use a completed checklist or an unverified collaborator report as proof of mission achievement.
+
+## 3. Record and close
+
+If tracking work, record evidence using the current revision and a permitted work tool or CLI:
+
+```sh
+ramblings acceptance record <work-id> A1 "Observed result and verification command" --revision <current-revision> --json
+ramblings work show <work-id> --json
+ramblings work complete <work-id> --revision <current-revision> --json
+```
+
+Record acceptance evidence only for confirmed criteria that were actually satisfied. Checklist-only work can complete after all tasks are settled and completed tasks have evidence. Do not clear blockers or skip tasks solely to pass completion checks.
+
+If a condition cannot be verified or work is unfinished, leave the item open and report the remaining limitation. Archiving is a separate user-authorized data-management action; it does not establish success.
