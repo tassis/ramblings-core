@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { checkPrimaryPolicy, checkWorkerPolicy, nativeWorkerOptions, requireExplicitWorkerPolicy, roleLaunchWrap } from "../server/permissions";
 import { defaultRolePolicy, primaryDisabledTools, roleCapabilities, type RoleNode } from "../shared/contract";
-import { workerGuardSource } from "../server/worker-guard";
+import { workerGuardSource, workerGuardWrap } from "../server/worker-guard";
 
 test("isolated worker policies fail closed without dedicated provider and host launcher", async () => {
   const node: RoleNode = {
@@ -156,6 +156,8 @@ test("Pi and OMP worker guards restrict tool exposure and gate command requests"
         assert.equal(await call(bash, { hasUI: true, ui: { confirm: async () => true } }), undefined);
       }
     }
+    // OMP native approval modes gate bash; the guard never prompts for it.
+    assert.equal((await call({ toolName: "bash", input: { command: "pwd" } }, {}))?.block ?? false, readOnly);
   }
   assert.equal(defaultRolePolicy("implementer", "omp").modeId, "write");
   assert.equal(defaultRolePolicy("reviewer", "omp").modeId, "ask");
@@ -164,7 +166,7 @@ test("Pi and OMP worker guards restrict tool exposure and gate command requests"
 });
 
 test("managed discussion guard retains only drafting and advisory tools alongside reads", async () => {
-  const source = workerGuardSource("omp", true, true);
+  const source = workerGuardSource(true, true);
   const { default: register } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
   const handlers = new Map<string, (...args: any[]) => Promise<any>>();
   let tools = ["read", "write", "bash", "paseo_create_agent", "ramblings_draft_work"];

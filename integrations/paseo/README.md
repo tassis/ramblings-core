@@ -120,14 +120,19 @@ paseo plugin install git:tassis/ramblings-core:integrations/paseo --ref rewrite/
   native edit allowed and shell commands requiring approval. Tasks,
   external-directory access and Paseo orchestration are restricted. Shell
   approval is not an OS restriction on where a command can write.
-  OMP and Pi workers use the same role policies through a managed, per-launch
-  native extension and tool selection. OMP uses Always Ask for read-only
-  roles and Write mode for implementers, with a native approval configuration
-  overlay to deny writes for read-only roles and prompt for bash for writers.
-  Pi has no matching native mode; its extension requests a native Paseo
-  confirmation before bash. Unknown tools are denied by the worker guard.
+  OMP and Pi workers use the same role policies. OMP uses Always Ask for
+  read-only roles and Write mode for implementers, with a managed per-launch
+  discussion guard and a native approval configuration overlay to deny
+  writes for read-only roles and prompt for bash for writers. Pi has no
+  matching native mode and loads no Ramblings guard: native `--tools` and
+  `--no-mcp` restrict tool exposure, and bash adjudication belongs to the
+  harness once `@gotgenes/pi-permission-system` is installed in the agent
+  directory the Pi session uses (procedure below). Vanilla Pi never prompts
+  for commands, so an agent directory without the extension leaves Pi bash
+  ungated; the operator owns that migration and Ramblings performs none.
+  Unknown tools are denied by the worker allowlist (Pi `--tools`, OMP guard).
   These controls apply to the model tool pipeline. Trusted extensions and
-  the harness process itself are not sandboxed. The guard and overlay are
+  the harness process itself are not sandboxed. The OMP guard and overlay are
   automatically generated under the Ramblings configuration directory; no
   separate Pi permission plugin or change to the user's global Pi/OMP
   configuration is required. Skill discovery is not disabled. The initial

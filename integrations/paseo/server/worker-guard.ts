@@ -10,16 +10,17 @@ const discussionToolNames = [
   "get_agent_status", "get_agent_activity", "list_agents",
 ];
 
-// Both Pi and OMP support the tool_call extension event. Keep this source
-// independent of the plugin runtime: the native harness loads it itself.
-export function workerGuardSource(harness: "pi" | "omp", readOnly: boolean, discussion = false) {
+// OMP supports the tool_call extension event. Keep this source independent of
+// the plugin runtime: the native harness loads it itself. Pi workers load no
+// guard: native --tools restricts exposure and the pi-permission-system
+// extension in the managed agent directory adjudicates bash.
+export function workerGuardSource(readOnly: boolean, discussion = false) {
   const discussionTools = discussion ? discussionToolNames.flatMap(name => [name, `paseo_${name}`]) : [];
   return `export default function ramblingsWorkerGuard(pi) {
   const readTools = new Set(["read", "grep", "find", "glob", "ls"]);
   const discussionTools = new Set(${JSON.stringify(discussionTools)});
   const writeTools = new Set(["edit", "write"]);
   const readOnly = ${readOnly};
-  const nativeApproval = ${harness === "omp"};
   const allowed = new Set([...readTools, ...discussionTools, ...(!readOnly ? [...writeTools, "bash"] : [])]);
   pi.on("before_agent_start", async () => {
     const active = pi.getActiveTools().filter(name => allowed.has(name));
@@ -30,7 +31,7 @@ export function workerGuardSource(harness: "pi" | "omp", readOnly: boolean, disc
     }
     await pi.setActiveTools(active);
   });
-  pi.on("tool_call", async (event, ctx) => {
+  pi.on("tool_call", async (event) => {
     const name = event.toolName;
     if (readTools.has(name) || discussionTools.has(name)) return;
     if (!readOnly && writeTools.has(name)) return;
@@ -63,22 +64,25 @@ function guardFile(directory: string, source: string, extension: string) {
 export function workerGuardWrap(harness: "pi" | "omp", readOnly: boolean, discussion = false): PluginLaunchWrap {
   if (harness === "pi" && discussion)
     throw new Error("Pi Conductor requires verified direct exposure of Ramblings tools");
-  const config = z.object({ config: z.string() }).parse(core(["paths"])).config;
-  const directory = join(config, "presets", "paseo", "worker-guards");
-  const file = guardFile(directory, workerGuardSource(harness, readOnly, discussion), "ts");
   const tools = (harness === "omp" ? ["read", "grep", "glob"] : ["read", "grep", "find", "ls"])
     .concat(readOnly ? [] : ["edit", "write", "bash"]).join(",");
+  // Pi loads no Ramblings guard: native --tools restricts exposure and the
+  // pi-permission-system extension in the managed agent directory adjudicates
+  // bash. Vanilla Pi never prompts, so an unmigrated agent directory leaves
+  // Pi bash ungated; integrations/paseo/README.md documents the migration.
+  if (harness === "pi")
+    return ["/bin/sh", "-c", 'tools=$1; shift 1; exec "$@" --tools "$tools" --no-mcp', "ramblings-worker-guard", tools];
+  const config = z.object({ config: z.string() }).parse(core(["paths"])).config;
+  const directory = join(config, "presets", "paseo", "worker-guards");
+  const file = guardFile(directory, workerGuardSource(readOnly, discussion), "ts");
   // Append the extension to the host's complete native argv, including any
   // executable prefix. No arguments or paths are interpolated into shell code.
-  if (harness === "omp") {
-    const approval = readOnly ? { bash: "deny", edit: "deny", write: "deny" } : { bash: "prompt" };
-    const overlay = guardFile(directory, JSON.stringify({ tools: { approval: {
-      ...approval,
-      ...(discussion ? Object.fromEntries(discussionToolNames.map(name => [name, "allow"])) : {}),
-    } } }), "yml");
-    if (discussion)
-      return ["/bin/sh", "-c", 'guard=$1; config=$2; shift 2; exec "$@" --config "$config" --extension "$guard"', "ramblings-worker-guard", file, overlay];
-    return ["/bin/sh", "-c", 'guard=$1; config=$2; tools=$3; shift 3; exec "$@" --config "$config" --tools "$tools" --extension "$guard"', "ramblings-worker-guard", file, overlay, tools];
-  }
-  return ["/bin/sh", "-c", 'guard=$1; tools=$2; shift 2; exec "$@" --tools "$tools" --no-mcp --extension "$guard"', "ramblings-worker-guard", file, tools];
+  const approval = readOnly ? { bash: "deny", edit: "deny", write: "deny" } : { bash: "prompt" };
+  const overlay = guardFile(directory, JSON.stringify({ tools: { approval: {
+    ...approval,
+    ...(discussion ? Object.fromEntries(discussionToolNames.map(name => [name, "allow"])) : {}),
+  } } }), "yml");
+  if (discussion)
+    return ["/bin/sh", "-c", 'guard=$1; config=$2; shift 2; exec "$@" --config "$config" --extension "$guard"', "ramblings-worker-guard", file, overlay];
+  return ["/bin/sh", "-c", 'guard=$1; config=$2; tools=$3; shift 3; exec "$@" --config "$config" --tools "$tools" --extension "$guard"', "ramblings-worker-guard", file, overlay, tools];
 }
