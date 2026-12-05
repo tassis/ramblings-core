@@ -42,3 +42,21 @@ documents and proposes Mission revisions. It cannot confirm a mission,
 change execution tasks or mark work complete. Include the tool name in
 the role's `allowedActions` if an allowlist is configured (as in the example).
 Other roles cannot execute this tool. Normal native permissions still apply.
+
+## Replacing the legacy integration
+
+Before switching, preserve the existing OpenCode configuration, legacy
+Ramblings configuration and project `.ramblings` records. The new Core
+does not automatically import those records. Keep existing native session
+history and user-installed roles/skills.
+
+After installing the Core binary and local integration package, prepare the
+new preset configuration with the models you intend to use. Replace only
+the legacy Ramblings plugin entry in OpenCode's configuration with the
+new package path; keep all unrelated plugins and settings. Refresh the
+configuration and check `opencode debug agents` for the two configured
+Ramblings roles. Verify a disposable Conductor can create a draft Work Item
+and propose a Mission before starting tracked implementation work.
+
+If the new integration fails to load, restore the previous plugin entry and
+configuration. The legacy records and new Core state remain separate.

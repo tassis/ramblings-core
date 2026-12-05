@@ -2,7 +2,7 @@
   "conductor": {
     "role": "conductor",
     "model": "provider/model",
-    "skills": ["brainstorming", "brief-writing", "planning", "objective-alignment"],
+    "skills": ["brainstorming", "brief-writing", "mission-writing", "planning", "objective-alignment"],
     "allowedActions": ["read", "glob", "grep", "list", "question", "skill", "ramblings_draft_work"]
   },
   "orchestrator": {

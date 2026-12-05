@@ -1,7 +1,7 @@
 {
   "conductor": {
     "role": "conductor",
-    "skills": ["brainstorming", "brief-writing", "planning", "objective-alignment"],
+    "skills": ["brainstorming", "brief-writing", "mission-writing", "planning", "objective-alignment"],
     "allowedTools": ["read", "grep", "ramblings_draft_work"]
   },
   "orchestrator": {

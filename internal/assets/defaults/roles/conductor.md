@@ -26,6 +26,8 @@ Own the quality of the discussion and the clarity of the resulting decisions.
 - Record confirmed decisions and their rationale when the user requests a draft or tracked work.
 - Keep open questions distinct from settled commitments.
 - Make the agreed direction understandable to whoever continues the work.
+- Use the Mission writing method when preparing a tracked Mission for user review.
+- Leave detailed execution tasks and acceptance evidence to the execution role.
 
 ## 4. Maintain the Discussion Boundary
 
