@@ -134,12 +134,42 @@ paseo plugin install git:tassis/ramblings-core:integrations/paseo --ref rewrite/
   These controls apply to the model tool pipeline. Trusted extensions and
   the harness process itself are not sandboxed. The OMP guard and overlay are
   automatically generated under the Ramblings configuration directory; no
-  separate Pi permission plugin or change to the user's global Pi/OMP
-  configuration is required. Skill discovery is not disabled. The initial
-  verified versions are OMP 19.4.3 and Pi 1.8.0 on Linux; both were tested
-  with a local `omlx/inkling` model for read-only access, native writes, and
-  approving and denying a command. Other extension-provided tools are not
-  included in the worker allowlist.
+  change to the user's global Pi/OMP configuration is required. Skill
+  discovery is not disabled. The initial verified versions are OMP 19.4.3
+  and Pi 1.8.0 on Linux; both were tested with a local `omlx/inkling` model.
+  Other extension-provided tools are not included in the worker allowlist.
+
+  Pi permission extension evaluation: `@gotgenes/pi-permission-system`
+  46.1.1 (MIT) was tested with Pi 1.8.0 and Paseo 0.19.1 using a separate
+  Pi agent directory. Paseo displayed the extension's one-time approval,
+  session approval and denial choices. Session approvals were recorded in
+  the extension's permission review log and cleared on agent reload.
+  Individual session-rule revocation has not been verified. The extension
+  was verified as the sole Pi bash gate: with no Ramblings guard loaded, a
+  headless session intercepted every bash call, executed only allowlisted
+  commands, denied the rest fail-closed (no side effects, review-log
+  records), and managed-session denials blocked execution. Session grants
+  persist for the session and are cleared on agent reload.
+
+  To adopt the extension without changing ordinary Pi sessions, use
+  a separate Pi agent directory and a disposable project. Install the
+  tested version into that directory, for example:
+
+  ```sh
+  PI_CODING_AGENT_DIR=/absolute/path/to/managed-pi \
+    pi install npm:@gotgenes/pi-permission-system@46.1.1
+  ```
+
+  Configure model access for that directory using Pi's normal configuration
+  and authentication mechanisms. In the daemon, set `PI_CODING_AGENT_DIR`
+  in the existing `ramblings-pi-worker` provider's `env` map, retaining
+  `extends: pi` and `paseoTools.enabled: false`. Do not change the native
+  `pi` provider. Until the provider points at the managed directory, Pi
+  workers run without any command gate. After migration, test a harmless
+  command and verify that rejecting the extension's prompt prevents
+  execution. Review the decisions in `extensions/pi-permission-system/logs/`
+  under the managed directory. Reload the agent to clear temporary session
+  grants.
 - `restricted-read-only` and `restricted-workspace-write`: use supported
   native provider restrictions with Paseo host tools disabled. No external
   launcher is required. Currently Codex is supported: the creation hook sets

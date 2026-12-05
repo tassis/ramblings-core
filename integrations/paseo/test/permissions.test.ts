@@ -126,35 +126,29 @@ test("managed primary and OMP approval policies reject incomplete native control
 });
 
 test("Pi and OMP worker guards restrict tool exposure and gate command requests", async () => {
-  for (const harness of ["pi", "omp"] as const) {
-    for (const readOnly of [true, false]) {
-      const source = workerGuardSource(harness, readOnly);
-      const { default: register } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
-      const handlers = new Map<string, (...args: any[]) => Promise<any>>();
-      let tools = ["read", "grep", "edit", "write", "bash", "execute", "custom_tool"];
-      register({
-        on: (event: string, handler: (...args: any[]) => Promise<any>) => handlers.set(event, handler),
-        getActiveTools: () => tools,
-        setActiveTools: (active: string[]) => { tools = active; },
-      });
-      await handlers.get("before_agent_start")!();
-      assert.deepEqual(tools, readOnly ? ["read", "grep"] : ["read", "grep", "edit", "write", "bash"]);
-      const call = handlers.get("tool_call")!;
-      const context = { hasUI: true, ui: { confirm: async () => false } };
-      assert.equal(await call({ toolName: "read" }, context), undefined);
-      assert.equal((await call({ toolName: "custom_tool" }, context)).block, true);
-      assert.equal((await call({ toolName: "execute" }, context)).block, true);
-      for (const toolName of ["edit", "write"]) {
-        const result = await call({ toolName }, context);
-        assert.equal(result?.block ?? false, readOnly);
-      }
-      const bash = { toolName: "bash", input: { command: "pwd" } };
-      const result = await call(bash, context);
-      assert.equal(result?.block ?? false, readOnly || harness === "pi");
-      if (!readOnly && harness === "pi") {
-        assert.equal((await call(bash, { hasUI: false })).block, true);
-        assert.equal(await call(bash, { hasUI: true, ui: { confirm: async () => true } }), undefined);
-      }
+  for (const readOnly of [true, false]) {
+    const piWrap = workerGuardWrap("pi", readOnly).join(" ");
+    assert.ok(piWrap.includes("--tools") && piWrap.includes("--no-mcp"));
+    assert.ok(!piWrap.includes("--extension"));
+    assert.ok(piWrap.includes(readOnly ? "read,grep,find,ls" : "read,grep,find,ls,edit,write,bash"));
+    const source = workerGuardSource(readOnly);
+    const { default: register } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
+    let tools = ["read", "grep", "edit", "write", "bash", "execute", "custom_tool"];
+    register({
+      on: (event: string, handler: (...args: any[]) => Promise<any>) => handlers.set(event, handler),
+      getActiveTools: () => tools,
+      setActiveTools: (active: string[]) => { tools = active; },
+    });
+    await handlers.get("before_agent_start")!();
+    assert.deepEqual(tools, readOnly ? ["read", "grep"] : ["read", "grep", "edit", "write", "bash"]);
+    const call = handlers.get("tool_call")!;
+    assert.equal(await call({ toolName: "read" }, {}), undefined);
+    assert.equal((await call({ toolName: "custom_tool" }, {})).block, true);
+    assert.equal((await call({ toolName: "execute" }, {})).block, true);
+    for (const toolName of ["edit", "write"]) {
+      const result = await call({ toolName }, {});
+      assert.equal(result?.block ?? false, readOnly);
     }
     // OMP native approval modes gate bash; the guard never prompts for it.
     assert.equal((await call({ toolName: "bash", input: { command: "pwd" } }, {}))?.block ?? false, readOnly);

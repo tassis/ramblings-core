@@ -35,13 +35,8 @@ export function workerGuardSource(readOnly: boolean, discussion = false) {
     const name = event.toolName;
     if (readTools.has(name) || discussionTools.has(name)) return;
     if (!readOnly && writeTools.has(name)) return;
-    if (!readOnly && name === "bash") {
-      if (nativeApproval) return;
-      if (!ctx.hasUI) return { block: true, reason: "Ramblings requires command approval" };
-      const approved = await ctx.ui.confirm("Ramblings command approval", String(event.input.command ?? ""));
-      if (approved) return;
-      return { block: true, reason: "Command approval denied" };
-    }
+    // OMP native approval modes gate bash; the guard enforces role exposure.
+    if (!readOnly && name === "bash") return;
     return { block: true, reason: "Tool is not permitted for this Ramblings worker role" };
   });
 }
