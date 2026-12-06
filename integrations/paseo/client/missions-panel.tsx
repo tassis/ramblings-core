@@ -4,11 +4,15 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import type { MissionRun } from "../shared/contract";
 import { missionDisplayStatus, missionProgress, orderedMissions, type MissionQueue, type MissionWork } from "../shared/mission-state";
 
-function statusColor(status: string, theme: PluginTheme) {
+export function statusColor(status: string, theme: PluginTheme) {
   if (["Running", "Completed"].includes(status)) return theme.colors.statusSuccess;
   if (["Blocked", "Paused", "Needs discussion", "Needs review", "Cancellation pending", "Waiting for permission", "Permission denied", "Runtime failure", "Waiting for user verification", "User verification failed"].includes(status))
     return theme.colors.statusWarning;
   return theme.colors.accent;
+}
+
+export function StatusLight({ color }: { color: string }) {
+  return <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: color, flexShrink: 0 }} />;
 }
 
 export function MissionDetailHeader({ work, runs, queue, theme }: {

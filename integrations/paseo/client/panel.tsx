@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Modal, Icon, ProviderIcon, SettingsSelect, copyText } from "@getpaseo/plugin/client/ui";
 import { WorkEditorFields, type WorkEditorValue } from "./work-editor";
 import { TeamDashboard } from "./team-dashboard";
-import { MissionList, MissionSection, MissionEntry, MissionDetailHeader } from "./missions-panel";
+import { MissionList, MissionSection, MissionEntry, MissionDetailHeader, StatusLight, statusColor } from "./missions-panel";
 import { MissionReviewDetails } from "./mission-review";
 import { missionStartBlocker, missionStatus, type MissionWork } from "../shared/mission-state";
 import { ActivityIndicator, Animated, View, Text, Pressable, ScrollView, TextInput } from "react-native";
@@ -380,6 +380,7 @@ export function TeamPanel(
     executions.find(entry => entry.agent.id === (agentRole === "conductor" ? linkedId : agentId));
   const currentRun = currentExecution?.run;
   const currentWork = works.data?.find(work => work.id === currentRun?.workId);
+  const currentStatus = currentWork && currentRun ? missionStatus(currentWork, currentRun) : undefined;
   const selectedExecutions = executions.filter(entry => entry.run.workId === item?.id);
   const selectedExecution = item ? selectedExecutions.length === 1 ? selectedExecutions[0] : undefined : currentExecution;
   const missionRun = selectedExecution?.run;
@@ -554,7 +555,7 @@ export function TeamPanel(
   });
   const text = { color: theme.colors.foreground };
   const muted = { color: theme.colors.foregroundMuted };
-  const button = (label: string, action: () => void, disabled = false) => (
+  const button = (label: string, action: () => void, disabled = false, light?: string) => (
     <Pressable
       accessibilityRole="button"
       disabled={disabled}
@@ -565,8 +566,12 @@ export function TeamPanel(
         backgroundColor: theme.colors.surface1,
         borderRadius: 5,
         margin: 3,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 7,
       }}
     >
+      {light ? <StatusLight color={light} /> : null}
       <Text style={text}>{label}</Text>
     </Pressable>
   );
@@ -639,7 +644,7 @@ export function TeamPanel(
   };
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0, padding: layout.compact ? 10 : 16 }} onLayout={event => setPanelWidth(event.nativeEvent.layout.width)}>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", rowGap: 6, marginBottom: 12 }}>
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", flexShrink: 1 }}>
         {deploy.isPending ? <View style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8 }}>
           <ActivityIndicator size="small" color={theme.colors.accent} />
@@ -649,8 +654,11 @@ export function TeamPanel(
         {agentId && (agentRole === "conductor" || agentRole === "orchestrator") ? button(
           pendingDeployment ? "Team health · Partial deployment" : health.error || health.data?.partial ? "Team health · Attention" : health.data?.rootId ? "Team health · Ready" : "Team health",
           () => { setHealthError(""); setShowHealth(true); void health.refetch(); },
+          false,
+          pendingDeployment || health.error || health.data?.partial ? theme.colors.statusWarning : health.data?.rootId ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
         ) : null}
-        {canControlMission ? button(`Project Queue${queueQuery.data?.paused ? " · Paused" : ""} (${queueQuery.data?.entries.length ?? 0})`, () => { setQueueError(""); setShowQueue(true); }) : null}
+        {canControlMission ? button(`Project Queue${queueQuery.data?.paused ? " · Paused" : ""} (${queueQuery.data?.entries.length ?? 0})`, () => { setQueueError(""); setShowQueue(true); }, false,
+          queueQuery.error || queueQuery.data?.paused ? theme.colors.statusWarning : queueQuery.data?.entries.length ? theme.colors.accent : theme.colors.foregroundMuted) : null}
         {agentRole === "orchestrator" && parentRole === "conductor" && parentWorkspaceId && parentWorkspaceId !== workspaceId && props.navigation
           ? button("Back to Conductor", () => props.navigation!.openWorkspace({ workspaceId: parentWorkspaceId })) : null}
         </View>
@@ -660,13 +668,16 @@ export function TeamPanel(
           <Text style={text}>Missions{currentRun ? ` · ${currentRun.status}` : ""}</Text>
         </Pressable>
       </View>
-      <View style={{ padding: 8, gap: 3, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8 }}>
+      <View style={{ padding: 14, gap: 8, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, marginBottom: 12 }}>
         <Text style={{ ...muted, fontSize: 12, fontWeight: "600" }}>Current Mission</Text>
         <Text style={{ ...text, fontWeight: "600" }}>{currentWork?.title ?? (executionQuery.isPending ? "Loading execution…" : executionQuery.error ? "Execution state unavailable" : "No current Mission")}</Text>
-        {currentWork && currentRun ? <Text style={muted}>{missionStatus(currentWork, currentRun)}</Text> : null}
+        {currentStatus ? <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+          <StatusLight color={statusColor(currentStatus, theme)} />
+          <Text style={{ color: statusColor(currentStatus, theme), fontWeight: "600", flexShrink: 1 }}>{currentStatus}</Text>
+        </View> : null}
         {item && item.id !== currentWork?.id ? <Text style={muted}>Viewing: {item.title}</Text> : null}
       </View>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingHorizontal: 8, marginBottom: 6 }}>
         <Icon name={currentSource === "Project" ? "Folder" : currentSource === "Built-in default" ? "Layers" : "User"} size={13} color={theme.colors.foregroundMuted} />
         <Text style={{ ...muted, fontSize: 12 }}>Current: {currentSource}</Text>
         {draft ? <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>· Unsaved changes</Text> : null}
