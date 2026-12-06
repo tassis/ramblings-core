@@ -30,6 +30,7 @@ export async function checkPrimaryPolicy(node: RoleNode, cwd: string, paseo: Pas
     throw new Error("Managed primary policy requires Paseo browser tools to be disabled on this host");
   if (typeof profile?.extends !== "string" || !supportedProviders.includes(profile.extends) ||
       config.tools?.enabled === false || profile.paseoTools?.enabled === false ||
+      profile.paseoTools?.disabledTools?.includes("ramblings_current_context") ||
       !primaryDisabledTools.every(tool => profile.paseoTools?.disabledTools?.includes(tool)))
     throw new Error("Primary provider must retain Ramblings tools and disable unrestricted Paseo mutations");
   if (!await readyProvider(node.provider, cwd, paseo))

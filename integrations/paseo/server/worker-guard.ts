@@ -6,7 +6,7 @@ import { z } from "zod";
 import { core } from "./core";
 
 const discussionToolNames = [
-  "ramblings_draft_work", "ramblings_create_collaborator", "ramblings_followup_collaborator",
+  "ramblings_current_context", "ramblings_draft_work", "ramblings_create_collaborator", "ramblings_followup_collaborator",
   "get_agent_status", "get_agent_activity", "list_agents",
 ];
 

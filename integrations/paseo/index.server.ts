@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "./server/paseo-types";
 import { draftingTool } from "./server/drafting";
 import { registerMissionExecution } from "./server/mission";
+import { currentContextTool } from "./server/context";
 import { createCollaborationTool, createCollaboratorFollowupTool } from "./server/collaboration";
 import { checkPrimaryPolicy, checkWorkerPolicy, findWorkerSnapshot, matchesNativeWorkerOptions, nativeWorkerOptions, openCodeKnownOptions, requireExplicitWorkerPolicy, roleLaunchWrap } from "./server/permissions";
 import {
@@ -331,13 +332,13 @@ export default function contribute(server: PluginServerContext) {
         instructions(
           node,
           request.cwd,
-          typeof workId === "string" ? workId : undefined,
+          role !== "conductor" && role !== "orchestrator" && typeof workId === "string" ? workId : undefined,
           nodes,
         ),
       ],
       tools:
-        role === "conductor" ? [...request.tools, draftingTool, createCollaborationTool(nodes), createCollaboratorFollowupTool(nodes)] :
-        role === "orchestrator" ? [...request.tools, missionExecution.pauseTool, createCollaborationTool(nodes), createCollaboratorFollowupTool(nodes)] : request.tools,
+        role === "conductor" ? [...request.tools, currentContextTool, draftingTool, createCollaborationTool(nodes), createCollaboratorFollowupTool(nodes)] :
+        role === "orchestrator" ? [...request.tools, currentContextTool, missionExecution.pauseTool, createCollaborationTool(nodes), createCollaboratorFollowupTool(nodes)] : request.tools,
     };
   });
   return missionExecution.cleanup;

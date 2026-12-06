@@ -282,7 +282,9 @@ export function instructions(
       ] : []),
     ] : []),
     "Core CLI: " + binary(),
-    item
+    (node.role === "conductor" || node.role === "orchestrator") && !item
+      ? "The current Work Item binding is dynamic. Use ramblings_current_context when starting Mission work, switching Work Items, or recovering an interaction before relying on a previous binding. If current context cannot be read, do not act on a stale binding. A paused or unconfirmed Mission does not authorize execution."
+      : item
       ? `Selected Work Item: ${item.id} (revision ${item.revision}). Read current state before updates.`
       : "No Work Item selected.",
     ...(node.role === "conductor"

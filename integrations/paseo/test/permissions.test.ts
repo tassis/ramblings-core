@@ -117,6 +117,8 @@ test("managed primary and OMP approval policies reject incomplete native control
   await checkPrimaryPolicy(primary, "/project", paseo);
   disabledTools = disabledTools.filter(tool => tool !== "create_agent");
   await assert.rejects(checkPrimaryPolicy(primary, "/project", paseo), /disable unrestricted/);
+  disabledTools = [...primaryDisabledTools, "ramblings_current_context"];
+  await assert.rejects(checkPrimaryPolicy(primary, "/project", paseo), /retain Ramblings tools/);
   disabledTools = [...primaryDisabledTools];
   enabled = false;
   await assert.rejects(checkPrimaryPolicy(primary, "/project", paseo), /retain Ramblings tools/);

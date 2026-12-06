@@ -213,6 +213,12 @@ test("Mission continuation requests another turn only for the active run", async
   let withdrawFailure = false;
   let sendFailure = false;
   let metadataFailure = false;
+  let afterMetadataWrite: (() => void) | undefined;
+  let failNextMetadata = false;
+  let timelineRead = () => ({ error: null, entries: [
+    { turnId: "turn-1", item: { type: "compaction", status: "completed" } },
+    { turnId: "turn-1", item: { type: "compaction", status: "completed" } },
+  ] });
   let reloads = 0;
   const handle = {
     current: () => agent,
@@ -223,10 +229,16 @@ test("Mission continuation requests another turn only for the active run", async
       return { agent };
     },
     backgroundWork: { list: async () => [], stop: async () => {} },
+    timeline: { refetch: async () => timelineRead() },
     respondToPermission: async () => { Object.assign(agent, { pendingPermissions: [] }); },
     setMetadata: async (patch: Record<string, unknown>) => {
       if (metadataFailure) throw new Error("Native metadata unavailable");
+      if (failNextMetadata) {
+        failNextMetadata = false;
+        throw new Error("Transient metadata failure");
+      }
       Object.assign(metadata, patch);
+      afterMetadataWrite?.();
     },
     queue: {
       list: async () => ({ held: false, items: queued }),
@@ -292,6 +304,8 @@ test("Mission continuation requests another turn only for the active run", async
     const turn = { agent, turnId: "turn-1", outcome: { kind: "completed" } };
     await finish(turn);
     assert.equal(messages.length, 2);
+    assert.match(messages[1], /previous native turn reported compaction/);
+    assert.match(messages[1], /ramblings_current_context/);
     await after(turn, context);
     assert.equal(messages.length, 2);
     assert.equal(await preference({ cwd: project, enabled: false }, context), false);
@@ -422,6 +436,62 @@ test("Mission continuation requests another turn only for the active run", async
     assert.equal((metadata[missionRunKey] as MissionRun).id, stranded.id);
     assert.deepEqual(queued, [{ id: "human-prompt" }]);
     queued.length = 0;
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    await finish({ ...turn, turnId: "missing-compaction" });
+    assert.match(messages.at(-1)!, /ramblings_current_context/);
+    assert.doesNotMatch(messages.at(-1)!, /previous native turn reported compaction/);
+    await control({ agentId: agent.id, action: "pause" }, context);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    timelineRead = () => { throw new Error("Timeline unavailable"); };
+    const beforeTimelineFailure = messages.length;
+    await finish({ ...turn, turnId: "timeline-unavailable" });
+    assert.equal(messages.length, beforeTimelineFailure + 1);
+    assert.match(messages.at(-1)!, /ramblings_current_context/);
+    await control({ agentId: agent.id, action: "pause" }, context);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    timelineRead = () => {
+      missionPreference(project, false);
+      return { error: null, entries: [] };
+    };
+    const beforePreferenceRace = messages.length;
+    await finish({ ...turn, turnId: "preference-race" });
+    assert.equal(messages.length, beforePreferenceRace);
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
+    missionPreference(project, true);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    timelineRead = () => {
+      Object.assign(agent, { backgroundWork: { count: 1 } });
+      return { error: null, entries: [] };
+    };
+    const beforeBackgroundRace = messages.length;
+    await finish({ ...turn, turnId: "background-race" });
+    assert.equal(messages.length, beforeBackgroundRace);
+    assert.equal(reloads, 0);
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
+    Object.assign(agent, { backgroundWork: { count: 0 } });
+    timelineRead = () => ({ error: null, entries: [] });
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    const queueRaceTurn = { ...turn, turnId: "queue-race-after-persist" };
+    await beforeTurn(queueRaceTurn, context);
+    afterMetadataWrite = () => {
+      afterMetadataWrite = undefined;
+      queued.push({ id: "user-during-dispatch" });
+    };
+    const beforeQueueRace = messages.length;
+    await after(queueRaceTurn, context);
+    assert.equal(messages.length, beforeQueueRace);
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
+    assert.deepEqual(queued, [{ id: "user-during-dispatch" }]);
+    queued.length = 0;
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    const metadataRaceTurn = { ...turn, turnId: "metadata-write-failure" };
+    await beforeTurn(metadataRaceTurn, context);
+    failNextMetadata = true;
+    const beforeMetadataFailure = messages.length;
+    await after(metadataRaceTurn, context);
+    assert.equal(messages.length, beforeMetadataFailure);
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /Transient metadata failure/);
     const ambiguous = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
     // Advance Core so the next boundary attempts a fresh dispatch.
     core(["checklist", "add", item.id, '{"id":"T","title":"Fixture","status":"completed","evidence":"checked"}', "--revision", "5", "--project", project], project);
@@ -508,8 +578,44 @@ test("open hooks activate only explicit role metadata", async () => {
   const result = await open({ request: selected });
   assert.equal(result.env.RAMBLINGS_OWNER, "paseo");
   assert.equal(result.appendSystemPrompt[0], "existing");
-  assert.ok(result.appendSystemPrompt[1].includes(workId));
-  assert.equal(result.tools[0].name, "ramblings_draft_work");
+  assert.ok(!result.appendSystemPrompt[1].includes(workId));
+  assert.match(result.appendSystemPrompt[1], /ramblings_current_context/);
+  assert.ok(result.tools.some((tool: any) => tool.name === "ramblings_draft_work"));
+  const contextTool = result.tools.find((tool: any) => tool.name === "ramblings_current_context");
+  const contextResult = await contextTool.execute({}, {
+    agent: { id: "conductor" },
+    paseo: { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: project, metadata: selected.metadata } }) }) } },
+  });
+  assert.equal(JSON.parse(contextResult.text).work.id, workId);
+  const unboundResult = await contextTool.execute({}, {
+    agent: { id: "conductor" },
+    paseo: { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: project, metadata: { [roleKey]: "conductor" } } }) }) } },
+  });
+  assert.equal(JSON.parse(unboundResult.text).work, undefined);
+  const readContext = (metadata: Record<string, unknown>) => contextTool.execute({}, {
+    agent: { id: "primary" },
+    paseo: { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: project, metadata } }) }) } },
+  });
+  const priorRun = { id: "old-run", workId: "old-work", status: "completed", revision: 3, unchangedTurns: 0 };
+  const rebound = await readContext({ [roleKey]: "orchestrator", [workKey]: workId, [missionRunKey]: priorRun });
+  assert.equal(JSON.parse(rebound.text).work.id, workId);
+  assert.equal(JSON.parse(rebound.text).run, undefined);
+  const mismatch = await readContext({ [roleKey]: "orchestrator", [workKey]: workId, [missionRunKey]: { ...priorRun, status: "running" } });
+  assert.equal(mismatch.isError, true);
+  const invalid = await readContext({ [roleKey]: "orchestrator", [workKey]: workId, [missionRunKey]: {} });
+  assert.equal(invalid.isError, true);
+  const missing = await readContext({ [roleKey]: "conductor", [workKey]: "00000000-0000-4000-8000-000000000000" });
+  assert.equal(missing.isError, true);
+  assert.equal((await readContext({ [roleKey]: "librarian" })).isError, true);
+  let lookup = 0;
+  const changed = await contextTool.execute({}, {
+    agent: { id: "conductor" },
+    paseo: { agents: { ref: () => ({ refresh: async () => ({
+      agent: { cwd: project, metadata: { [roleKey]: "conductor", [workKey]: lookup++ === 0 ? workId : null } },
+    }) }) } },
+  });
+  assert.equal(changed.isError, true);
+  assert.match(changed.text, /Context changed during recovery/);
   assert.equal(
     await open({ request: { ...selected, purpose: "history" } }),
     undefined,

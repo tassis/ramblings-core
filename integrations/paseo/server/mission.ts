@@ -33,10 +33,10 @@ function validateModel(agent: PaseoAgent) {
 }
 
 const continuation = (id: string) =>
-  `Continue the explicitly started Ramblings Mission ${id}. Read the current Work Item and confirmed objective, constraints, decisions, and relevant documents. Reconcile changes before acting. A material change requires a proposal and explicit user confirmation; do not confirm it yourself. If a proposal is pending, pause and let the user review it. Choose the next useful task, implement or coordinate using native collaboration, and independently verify results. Update the checklist and acceptance evidence. Progress reports do not end the Mission. Complete through the Core CLI only when all acceptance criteria are verified. If user input or a concrete blocker is necessary, record it and use ramblings_pause_mission. Do not wait for routine approval.`;
+  `Continue the explicitly started Ramblings Mission ${id} as Orchestrator. First call ramblings_current_context to recover the current persisted role, run, Work Item and progress; do not rely on a previous summary or binding. Read the current Work Item and confirmed objective, constraints, decisions, and relevant documents. Reconcile changes before acting. A material change requires a proposal and explicit user confirmation; do not confirm it yourself. If a proposal is pending, pause and let the user review it. Choose the next useful task, implement or coordinate using native collaboration, and independently verify results. Update the checklist and acceptance evidence. Progress reports do not end the Mission. Complete through the Core CLI only when all acceptance criteria are verified. If user input or a concrete blocker is necessary, record it and use ramblings_pause_mission. Do not wait for routine approval.`;
 
-function executionPrompt(id: string, reassessment?: string) {
-  return continuation(id) + (reassessment ? `\nThe user requested reassessment of blocked work and reported: ${reassessment}\nIndependently check the relevant prerequisites before changing any blocked task. Keep unresolved blockers; do not infer permission approval or proposal confirmation.` : "");
+function executionPrompt(id: string, reassessment?: string, compacted = false) {
+  return continuation(id) + (compacted ? "\nThe previous native turn reported compaction. Recover from persisted Core context before proceeding." : "") + (reassessment ? `\nThe user requested reassessment of blocked work and reported: ${reassessment}\nIndependently check the relevant prerequisites before changing any blocked task. Keep unresolved blockers; do not infer permission approval or proposal confirmation.` : "");
 }
 
 function runOf(agent: Pick<PaseoAgent, "metadata">) {
@@ -427,17 +427,24 @@ export function registerMissionExecution(server: PluginServerContext) {
     }
   }
 
-  async function dispatch(agent: PaseoAgentHandle, run: MissionRun, reassessment?: string, binding?: Parameters<PaseoAgentHandle["setMetadata"]>[0], validate?: () => void) {
+  async function dispatch(agent: PaseoAgentHandle, run: MissionRun, reassessment?: string, binding?: Parameters<PaseoAgentHandle["setMetadata"]>[0], validate?: () => void | Promise<void>, compacted = false) {
     return teamSerial(teamKey({ id: agent.id }), async () => {
-      validate?.();
+      if (binding) await validate?.();
       run = { ...run, continuationMessageId: randomUUID(), activeTurnId: undefined };
-      await agent.setMetadata({ ...binding, [missionRunKey]: run });
+      let persisted = false;
       try {
-        validate?.();
+        if (!binding) await validate?.();
+        await agent.setMetadata({ ...binding, [missionRunKey]: run });
+        persisted = true;
+        await validate?.();
         if (stopped || teamStopping(teamKey({ id: agent.id }))) throw new Error("Mission execution is stopping");
-        await agent.send(executionPrompt(run.workId, reassessment), { activeTurnBehavior: "queue", messageId: run.continuationMessageId });
+        await agent.send(executionPrompt(run.workId, reassessment, compacted), { activeTurnBehavior: "queue", messageId: run.continuationMessageId });
       } catch (error) {
-        return stopContinuation(agent, run, "paused", `Continuation failed: ${String(error)}`);
+        const latest = (await agent.refresh())?.agent;
+        const saved = latest && runOf(latest);
+        if (saved?.id !== run.id || (persisted && saved.continuationMessageId !== run.continuationMessageId))
+          throw error;
+        return stopContinuation(agent, saved, "paused", `Continuation failed: ${String(error)}`);
       }
       if (run.dispatchAccepted === false) return save(agent, { ...run, dispatchAccepted: true });
       return run;
@@ -542,7 +549,8 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (previous?.cleanupPending) throw new Error("Retry pending continuation cleanup first");
       if (previous && previous.workId !== workId) throw new Error("Start a separate execution for another Mission; retain this session");
       await checkPrimaryPolicy(validateModel(agent), agent.cwd, paseo);
-      if (agent.status !== "idle" || agent.pendingPermissions.length) throw new Error("Wait until the agent is idle");
+      if (agent.status !== "idle" || agent.pendingPermissions.length || agent.activeTurn || agent.backgroundWork?.count)
+        throw new Error("Wait until the agent is idle");
       if (!workId || agent.metadata?.[workKey] !== workId) throw new Error("Bind the Mission Work Item first");
       const work = showWork(agent.cwd, workId);
       if (work.worktree && realpathSync(work.worktree) !== realpathSync(agent.cwd))
@@ -1137,6 +1145,7 @@ export function registerMissionExecution(server: PluginServerContext) {
       const reason = outcomeReason(outcome);
       if (reason) return pause(reason);
       let continuationRun: MissionRun;
+      let compacted = false;
       try {
         const work = showWork(current.cwd, run.workId);
         if (work.status === "completed") return stopContinuation(handle, { ...next, revision: work.revision }, "completed");
@@ -1151,15 +1160,29 @@ export function registerMissionExecution(server: PluginServerContext) {
         if (!missionPreference(current.cwd))
           return pause("Auto execution is off; review and resume explicitly");
         if (current.pendingPermissions.length) return pause("Permission decision required");
+        if (current.backgroundWork?.count) return pause("Native background work is pending; review and resume when idle");
+        // A missed or unavailable event never disables the generic Core recovery
+        // instruction. Only a completed event from this exact turn affects the prompt.
+        try {
+          const timeline = await handle.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+          compacted = !timeline.error && timeline.entries.some(entry =>
+            entry.turnId === turnId && entry.item.type === "compaction" && entry.item.status === "completed");
+        } catch {
+          // Some providers do not expose compaction in their timeline.
+        }
         // A user message already in flight takes priority; its turn will
         // reconcile the current objective and trigger the next boundary.
+        const latest = (await handle.refresh())?.agent;
+        if (!latest || runOf(latest)?.id !== run.id || runOf(latest)?.status !== "running") return;
+        if (latest.pendingPermissions.length || latest.backgroundWork?.count || latest.activeTurn)
+          return pause("Native turn, permission or background work is pending; review and resume");
         const queue = await handle.queue.list();
         if (queue.held) return pause("Native message queue is held");
-        if (queue.items.length || current.status === "running") {
+        if (queue.items.length || latest.status === "running") {
           return pause("Native messages or another turn are pending; resume after reviewing them");
         }
-        if (current.status !== "idle") return pause(`Agent status: ${current.status}`);
-        await checkPrimaryPolicy(validateModel(current), current.cwd, paseo);
+        if (latest.status !== "idle") return pause(`Agent status: ${latest.status}`);
+        await checkPrimaryPolicy(validateModel(latest), latest.cwd, paseo);
         const unchangedTurns = work.revision === run.revision ? run.unchangedTurns + 1 : 0;
         if (unchangedTurns >= 2) return pause("Two turns ended without recorded Work Item progress");
         continuationRun = { ...next, revision: work.revision, unchangedTurns };
@@ -1168,7 +1191,25 @@ export function registerMissionExecution(server: PluginServerContext) {
       }
       // Dispatch owns its latest persisted message ID. Never catch a dispatch
       // failure here and write an older run snapshot over it.
-      await dispatch(handle, continuationRun);
+      const validateContinuation = async () => {
+        const queue = await handle.queue.list();
+        const latest = (await handle.refresh())?.agent;
+        const latestRun = latest && runOf(latest);
+        if (!latest || latest.archivedAt || latest.metadata?.[roleKey] !== "orchestrator" ||
+            latestRun?.id !== run.id || latestRun.status !== "running" || latestRun.runtimeId !== runtimeId ||
+            latestRun.cleanupPending || latestRun.pendingPermissionIds?.length ||
+            latest.metadata?.[workKey] !== run.workId || latest.status !== "idle" ||
+            latest.activeTurn || latest.pendingPermissions.length || latest.backgroundWork?.count ||
+            queue.held || queue.items.length)
+          throw new Error("Native execution changed; inspect and resume explicitly");
+        validateModel(latest);
+        const work = showWork(latest.cwd, run.workId);
+        if (work.status !== "active" || work.mission?.proposal ||
+            (run.confirmedRevisions !== undefined && work.mission?.confirmed?.length !== run.confirmedRevisions) ||
+            hasBlockedRemainingTasks(work) || waitingForManualChecks(work) || !missionPreference(latest.cwd))
+          throw new Error("Mission eligibility changed; review and resume explicitly");
+      };
+      await dispatch(handle, continuationRun, undefined, undefined, validateContinuation, compacted);
     });
   });
   const pauseTool = defineAgentTool({

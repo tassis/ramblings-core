@@ -307,6 +307,30 @@ idle, execution paused, and the native queue empty. A stale confirmation
 fails; refresh the proposal before retrying.
 The plugin requests another turn after a successful turn ends while the
 Mission remains active. The agent reads current state before proceeding.
+The Conductor and Orchestrator receive role instructions at native session
+open and use `ramblings_current_context` to read their current binding,
+latest confirmed objective, checklist and acceptance state directly from
+Core. A continuation asks for this fresh context even when the provider
+does not report compaction. When the completed turn's native timeline
+reports compaction, the same continuation also identifies that event.
+Compaction detection does not send an extra message or reload the session.
+It cannot inject instructions into a turn already in progress, and missing
+or failed timeline reads fall back to normal continuation recovery.
+
+Observed on an isolated Paseo 0.19.1 host:
+
+| Provider | Manual compaction | Automatic compaction |
+| --- | --- | --- |
+| OpenCode 2.4.4 | `loading` → `completed` → turn completion, matching turn ID | Same sequence with a project-local low compaction threshold |
+| OMP 19.4.3 (`paseo-omp` 5.8.4) | `loading` → `completed`, without a turn ID; a follow-up can start before completion | No automatic event observed in two threshold-controlled probes; use generic recovery |
+| Pi 1.8.0 | `loading` → `completed`, without a turn ID; a follow-up can start before completion | `loading` → `completed` → turn completion, matching turn ID |
+
+OMP and Pi also emit a completed item for a manual compaction that fails
+because the session is too small. A completed timeline item therefore
+indicates a reported lifecycle boundary, not proof that a summary succeeded.
+The next Mission continuation always uses live Core context independently
+of the compaction notification.
+
 Completion is determined by the Core's recorded acceptance and lifecycle
 rules. A pending objective proposal, failed turn, blocked remaining tasks,
 or two consecutive turns without recorded progress pauses continuation.
@@ -343,6 +367,10 @@ Pause, cancel, recovery and cleanup controls remain available from native
 execution metadata even if Core work records cannot be loaded.
 If another native message or turn is pending at the continuation boundary,
 execution pauses for review rather than assuming another completion event.
+The server rechecks Core eligibility, native idle state, permissions and the
+queue before continuation delivery. The public SDK does not currently expose
+an atomic idle-only send; a native message arriving between the final check
+and the send can still race with an already authorized queued continuation.
 An idle stranded run can also be recovered explicitly.
 An already delivered native message cannot be withdrawn; cancellation must
 interrupt the active turn and verify the resulting native state.
