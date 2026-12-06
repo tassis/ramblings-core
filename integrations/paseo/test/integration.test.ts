@@ -8,6 +8,8 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server";
 import { draftWork, draftingTool } from "../server/drafting";
 import { createCollaborationTool, createCollaboratorFollowupTool } from "../server/collaboration";
+import { authorizeEntry, queuedProjects, readMissionQueue, reviewMission, saveMissionQueue } from "../server/mission-queue";
+import { registerMissionExecution } from "../server/mission";
 import {
   instructions,
   listWork,
@@ -23,6 +25,7 @@ import {
   listProjectTeams,
   normalizeRoleAccessChanges,
   core,
+  projectIdentity,
 } from "../server/core";
 import {
   roleKey,
@@ -35,6 +38,8 @@ import {
   missionPreferenceRpc,
   missionConfirmRpc,
   missionHandoffRpc,
+  missionQueueRpc,
+  missionReviewRpc,
   deployPresetRpc,
   teamHealthRpc,
   recoverRoleRpc,
@@ -84,6 +89,111 @@ before(() => {
       { encoding: "utf8" },
     ),
   ).id;
+});
+
+test("Queue authorization binds confirmed objective, plan and team independently of progress", () => {
+  const item = core(["work", "create", "Queue authorization"], project) as { id: string };
+  const objective = { objective: "Verify a fixture", acceptance: [{ id: "A1", text: "Verified" }] };
+  core(["mission", "propose", item.id, JSON.stringify(objective), "--revision", "1"], project);
+  core(["mission", "confirm", item.id, "--revision", "2"], project);
+  const team = readTeam();
+  const reviewed = reviewMission(project, item.id, team);
+  const other = core(["work", "create", "Same objective, different Work Item"], project) as { id: string };
+  core(["mission", "propose", other.id, JSON.stringify(objective), "--revision", "1"], project);
+  core(["mission", "confirm", other.id, "--revision", "2"], project);
+  assert.throws(() => authorizeEntry(project, "conductor", other.id, reviewed.fingerprint, team), /review again/);
+  const id = projectIdentity(project).id;
+  assert.deepEqual(readMissionQueue(id), { entries: [] });
+  const entry = authorizeEntry(project, "conductor", item.id, reviewed.fingerprint, team);
+  saveMissionQueue(id, { entries: [entry] });
+  assert.deepEqual(readMissionQueue(id), { entries: [entry] });
+  assert.ok(queuedProjects().includes(id));
+  core(["checklist", "add", item.id, JSON.stringify({ id: "T1", title: "Verify", status: "pending" }), "--revision", "3"], project);
+  assert.equal(reviewMission(project, item.id, team).fingerprint, reviewed.fingerprint);
+  core(["artifact", "write", item.id, "plan", "Changed plan"], project);
+  assert.throws(() => authorizeEntry(project, "conductor", item.id, reviewed.fingerprint, team), /review again/);
+  const updated = reviewMission(project, item.id, team);
+  assert.equal(updated.plan, "Changed plan");
+  core(["mission", "propose", item.id, JSON.stringify({ ...objective, objective: "Changed" }), "--revision", "4"], project);
+  assert.throws(() => authorizeEntry(project, "conductor", item.id, updated.fingerprint, team), /pending proposal/);
+  saveMissionQueue(id, { entries: [] });
+});
+
+test("Queue restart requires explicit resume and uncertain dispatch is never resent", async () => {
+  const item = core(["work", "create", "Restart queue"], project) as { id: string };
+  core(["mission", "propose", item.id, '{"objective":"Verify","acceptance":[{"id":"A1","text":"Verified"}]}', "--revision", "1"], project);
+  core(["mission", "confirm", item.id, "--revision", "2"], project);
+  const id = projectIdentity(project).id;
+  const conductor = { id: "conductor", cwd: project, status: "idle", pendingPermissions: [], metadata: { [roleKey]: "conductor" } };
+  const nativeRun = { id: "previous-run", workId: "previous-work", status: "paused", revision: 3, unchangedTurns: 0, reason: "Provider permission request", pendingPermissionIds: ["request"] };
+  const previous = { id: "previous", cwd: project, status: "idle", pendingPermissions: [], metadata: { [roleKey]: "orchestrator", [missionRunKey]: nativeRun } };
+  const worker = { id: "worker", cwd: project, title: "QA worker", status: "idle", pendingPermissions: [], metadata: { [roleKey]: "librarian" }, labels: { "paseo.parent-agent-id": previous.id } };
+  let listed: any[] = [];
+  const context = { paseo: {
+    agents: { ref: (id: string) => ({ refresh: async () => ({ agent: id === worker.id ? worker : id === previous.id ? previous : conductor }) }), list: async () => ({ entries: listed.map(agent => ({ agent })), pageInfo: {} }) },
+  } };
+  const handlers = new Map<unknown, (input: any, context: any) => Promise<any>>();
+  const hooks = new Map<string, (input: any, context: any) => Promise<any>>();
+  const register = () => registerMissionExecution({
+    handle(contract: unknown, handler: (input: any, context: any) => Promise<any>) { handlers.set(contract, handler); },
+    addHook(name: string, handler: (input: any, context: any) => Promise<any>) { hooks.set(name, handler); },
+  } as unknown as PluginServerContext);
+  let runtime = register();
+  const rpc = (action: any) => handlers.get(missionQueueRpc)!({ agentId: conductor.id, action }, context);
+  try {
+    const reviewed = await handlers.get(missionReviewRpc)!({ agentId: conductor.id, workId: item.id }, context);
+    const added = await rpc({ kind: "add", workId: item.id, fingerprint: reviewed.fingerprint });
+    assert.equal(added.entries.length, 1);
+    assert.equal(added.paused, undefined);
+    runtime.cleanup();
+    runtime = register();
+    const restarted = await rpc({ kind: "read" });
+    assert.match(restarted.paused, /Service restarted/);
+    assert.deepEqual(restarted.entries, added.entries);
+    assert.notEqual(restarted.runtimeId, added.runtimeId);
+    await runtime.reconcileQueues(context.paseo as any);
+    assert.equal(readMissionQueue(id).entries[0].status, "queued");
+    const resumed = await rpc({ kind: "resume" });
+    assert.equal(resumed.paused, undefined);
+    resumed.entries[0].status = "dispatching";
+    saveMissionQueue(id, resumed);
+    await runtime.reconcileQueues(context.paseo as any);
+    assert.match(readMissionQueue(id).paused!, /outcome is unknown/);
+    assert.equal((await rpc({ kind: "resume" })).entries[0].status, "needs-review");
+    listed = [previous];
+    await rpc({ kind: "add", workId: item.id, fingerprint: reviewed.fingerprint });
+    await runtime.reconcileQueues(context.paseo as any);
+    assert.match(readMissionQueue(id).waiting!, /permission decision/);
+    nativeRun.pendingPermissionIds = [];
+    nativeRun.reason = "Provider permission denied";
+    await runtime.reconcileQueues(context.paseo as any);
+    assert.match(readMissionQueue(id).paused!, /permission denied/);
+    assert.equal(readMissionQueue(id).entries[0].status, "queued");
+    nativeRun.status = "running";
+    await rpc({ kind: "resume" });
+    nativeRun.status = "paused";
+    nativeRun.reason = "Agent turn failed: fixture runtime error";
+    await runtime.reconcileQueues(context.paseo as any);
+    assert.match(readMissionQueue(id).paused!, /fixture runtime error/);
+    nativeRun.status = "running";
+    await rpc({ kind: "resume" });
+    listed = [];
+    await runtime.reconcileQueues(context.paseo as any);
+    assert.match(readMissionQueue(id).paused!, /execution is unavailable/);
+    assert.equal(readMissionQueue(id).entries[0].status, "queued");
+    listed = [previous];
+    nativeRun.status = "paused";
+    await rpc({ kind: "resume" });
+    await Promise.all([
+      hooks.get("agent.permission.after")!({ agent: worker, requestId: "denied-worker", resolution: { behavior: "deny" } }, context),
+      runtime.reconcileQueues(context.paseo as any),
+    ]);
+    assert.match(readMissionQueue(id).paused!, /Native collaborator permission denied/);
+    assert.equal(readMissionQueue(id).entries[0].status, "queued");
+  } finally {
+    runtime.cleanup();
+    saveMissionQueue(id, { entries: [] });
+  }
 });
 
 test("Mission continuation requests another turn only for the active run", async () => {

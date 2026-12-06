@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Modal, Icon, ProviderIcon, SettingsSelect, copyText } from "@getpaseo/plugin/client/ui";
 import { WorkEditorFields, type WorkEditorValue } from "./work-editor";
 import { TeamDashboard } from "./team-dashboard";
-import { MissionList, MissionSection, MissionEntry } from "./missions-panel";
+import { MissionList, MissionSection, MissionEntry, MissionDetailHeader } from "./missions-panel";
+import { MissionReviewDetails } from "./mission-review";
 import { missionStartBlocker, missionStatus, type MissionWork } from "../shared/mission-state";
 import { ActivityIndicator, Animated, View, Text, Pressable, ScrollView, TextInput } from "react-native";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -52,6 +53,8 @@ import {
   missionExecutionsRpc,
   missionPreferenceRpc,
   missionHandoffRpc,
+  missionReviewRpc,
+  missionQueueRpc,
   executionAgentKey,
   workBindRpc,
   workLifecycleRpc,
@@ -65,7 +68,7 @@ import {
 } from "../shared/contract";
 
 export function TeamPanel(
-  props: PluginWorkspacePanelProps | PluginAgentPanelProps,
+  props: (PluginWorkspacePanelProps | PluginAgentPanelProps) & { openReview?: (params: { agentId: string; workId: string; workspaceId: string }) => void },
 ) {
   const { theme, layout, workspaceId } = props;
   const cwd = useWorkspace(workspaceId, (w) => w.directory);
@@ -78,6 +81,8 @@ export function TeamPanel(
   const rpcExecutions = useRpc(missionExecutionsRpc);
   const rpcPreference = useRpc(missionPreferenceRpc);
   const rpcHandoff = useRpc(missionHandoffRpc);
+  const rpcReviewMission = useRpc(missionReviewRpc);
+  const rpcQueue = useRpc(missionQueueRpc);
   const rpcBind = useRpc(workBindRpc);
   const rpcLifecycle = useRpc(workLifecycleRpc);
   const rpcConfirm = useRpc(missionConfirmRpc);
@@ -439,6 +444,33 @@ export function TeamPanel(
     onError: error => setWorkEditorError(String(error)),
   });
   const [launchReview, setLaunchReview] = useState<MissionWork | null>(null);
+  const [freshSession, setFreshSession] = useState(false);
+  useEffect(() => setFreshSession(false), [launchReview?.id]);
+  const reviewQuery = useQuery({
+    queryKey: ["ramblings-review", props.host.id, agentId, launchReview?.id, launchReview?.revision],
+    queryFn: () => rpcReviewMission({ agentId: agentId!, workId: launchReview!.id }),
+    enabled: !!agentId && !!launchReview,
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const queueQuery = useQuery({
+    queryKey: ["ramblings-queue", props.host.id, agentId],
+    queryFn: () => rpcQueue({ agentId: agentId!, action: { kind: "read" } }),
+    enabled: canControlMission,
+    refetchInterval: 2000,
+  });
+  const [showQueue, setShowQueue] = useState(false);
+  const [queueError, setQueueError] = useState("");
+  const queueAction = useMutation({
+    mutationFn: (action: Parameters<typeof rpcQueue>[0]["action"]) => rpcQueue({ agentId: agentId!, action }),
+    onMutate: () => setQueueError(""),
+    onSuccess: (_, action) => {
+      void queueQuery.refetch();
+      if (action.kind === "add") { setLaunchReview(null); setShowQueue(true); }
+    },
+    onError: error => setQueueError(String(error)),
+  });
   const [lifecycleReview, setLifecycleReview] = useState<{ work: MissionWork; kind: "archive" | "complete" | "manual"; criterionId?: string } | null>(null);
   const [observation, setObservation] = useState("");
   const [lifecycleError, setLifecycleError] = useState("");
@@ -470,7 +502,7 @@ export function TeamPanel(
       if (boundWork !== reviewed.id && (agentRole === "conductor" || !separateExecution))
         await rpcBind({ agentId: agentId!, workId: reviewed.id });
       if (action === "confirm") {
-        const revision = await rpcConfirm({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision });
+        const revision = await rpcConfirm({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision, fingerprint: reviewQuery.data!.fingerprint });
         const refreshed = await works.refetch();
         const confirmed = refreshed.data?.find(work => work.id === reviewed.id);
         if (!confirmed || confirmed.revision !== revision || confirmed.mission?.proposal)
@@ -480,9 +512,9 @@ export function TeamPanel(
       }
       const changedPrerequisites = reassessment?.trim() || undefined;
       if (separateExecution)
-        await rpcHandoff({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision, reassessment: changedPrerequisites });
+        await rpcHandoff({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision, reassessment: changedPrerequisites, fingerprint: reviewQuery.data!.fingerprint });
       else
-        await rpcMission({ agentId: executionId!, action: changedPrerequisites ? "reassess" : "start", workId: reviewed.id, revision: reviewed.revision, runId: missionRun?.id, reassessment: changedPrerequisites });
+        await rpcMission({ agentId: executionId!, action: changedPrerequisites ? "reassess" : "start", workId: reviewed.id, revision: reviewed.revision, runId: missionRun?.id, reassessment: changedPrerequisites, fingerprint: reviewQuery.data!.fingerprint });
       setLaunchReview(null);
       setReassessment(null);
       void executionQuery.refetch();
@@ -618,6 +650,7 @@ export function TeamPanel(
           pendingDeployment ? "Team health · Partial deployment" : health.error || health.data?.partial ? "Team health · Attention" : health.data?.rootId ? "Team health · Ready" : "Team health",
           () => { setHealthError(""); setShowHealth(true); void health.refetch(); },
         ) : null}
+        {canControlMission ? button(`Project Queue${queueQuery.data?.paused ? " · Paused" : ""} (${queueQuery.data?.entries.length ?? 0})`, () => { setQueueError(""); setShowQueue(true); }) : null}
         {agentRole === "orchestrator" && parentRole === "conductor" && parentWorkspaceId && parentWorkspaceId !== workspaceId && props.navigation
           ? button("Back to Conductor", () => props.navigation!.openWorkspace({ workspaceId: parentWorkspaceId })) : null}
         </View>
@@ -736,6 +769,7 @@ export function TeamPanel(
           </Pressable>
           <Pressable accessibilityRole="button" accessibilityLabel="Close Missions" onPress={() => setOverlay(false)} style={{ padding: 5 }}><Icon name="X" size={17} color={theme.colors.foregroundMuted} /></Pressable>
         </View>
+        {item ? <MissionDetailHeader work={item} runs={executions.map(entry => entry.run)} queue={queueQuery.data} theme={theme} /> : null}
         <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10 }}>
         <View style={{ minWidth: 0 }}>
           <View style={{ gap: 4, marginBottom: 10 }}>
@@ -745,7 +779,7 @@ export function TeamPanel(
           </View>
           {agentId && missionRun && (item?.id === missionRun.workId || !works.data?.some(work => work.id === missionRun.workId)) ? (
             <View style={{ gap: 4, padding: 8 }}>
-              <Text style={text}>Mission execution: {previousClosed && !missionRun.cleanupPending ? previousWork!.status : missionRun.status === "cancelled" && missionRun.cleanupPending ? "cancellation pending" : missionRun.status}</Text>
+              {!item ? <Text style={text}>Mission execution: {previousClosed && !missionRun.cleanupPending ? previousWork!.status : missionRun.status === "cancelled" && missionRun.cleanupPending ? "cancellation pending" : missionRun.status}</Text> : null}
               {missionRun.reason ? <Text style={muted}>{missionRun.reason}</Text> : null}
               {missionRun.cleanupPending ? <>
                 <Text style={muted}>{missionRun.status === "cancelled" ? "Stopping the execution team is incomplete. Retry cancellation." : "Queued continuation cleanup is pending."}</Text>
@@ -760,12 +794,10 @@ export function TeamPanel(
                 : null}
             </View>
           ) : null}
-          {!item ? <MissionList works={works.data ?? []} runs={executions.map(entry => entry.run)} boundWork={boundWork} theme={theme}
+          {!item ? <MissionList works={works.data ?? []} runs={executions.map(entry => entry.run)} boundWork={boundWork} theme={theme} queue={queueQuery.data}
             onSelect={id => { setSelected(id); props.tab.setState({ mode, selected: id, projectMode }); }} /> : null}
           {item ? (
             <View key={item.id} style={{ padding: 8, gap: 6 }}>
-              <Text style={{ ...text, fontSize: 18, fontWeight: "600" }}>{item.title}</Text>
-              <Text style={muted}>{missionStatus(item, missionRun)}</Text>
               {selectedExecution && selectedExecution.agent.id !== agentId ? button("Open this Mission's execution", () => openImplementation(selectedExecution.agent.id, selectedExecution.agent.workspaceId)) : null}
               {missionRun?.workId === item.id && permissionPending ? <Text style={{ color: theme.colors.statusWarning }}>Provider permission request: resolve it in the native agent session before resuming. Ramblings does not approve permissions.</Text> : null}
               {missionRun?.workId === item.id && executionStatus === "error" ? <Text style={{ color: theme.colors.statusDanger }}>Runtime failure: inspect the native session and reopen it before resuming.</Text> : null}
@@ -782,7 +814,10 @@ export function TeamPanel(
                   )
                 : null}
               {canControlMission && ["draft", "active"].includes(item.status) && (proposal || mission) ?
-                button(proposal ? "Review & confirm Mission" : "Review & start Mission", () => { setLaunchError(""); setReassessment(null); setLaunchReview(item); }, missionRun?.status === "running") : null}
+                button(proposal ? "Review & confirm Mission" : "Review Mission / Plan", () => {
+                  if (props.openReview && agentId) props.openReview({ agentId, workId: item.id, workspaceId });
+                  else { setLaunchError(""); setQueueError(""); setReassessment(null); setLaunchReview(item); }
+                }) : null}
               {canControlMission && item.status === "active" && !proposal && item.checklist?.some(task => task.status === "blocked") ?
                 button("Reassess blockers & resume", () => { setLaunchError(""); setReassessment(""); setLaunchReview(item); }, executingWork(item.id)) : null}
               {canControlMission && item.status === "active" && mission && !proposal &&
@@ -1174,34 +1209,51 @@ export function TeamPanel(
           {button("Close", () => setEvidenceDetail(null))}
         </Modal.Content>
       </Modal>
-      <Modal title="Review Mission" open={!!launchReview} onOpenChange={open => { if (!open && !launch.isPending) { setLaunchReview(null); setReassessment(null); } }}>
+      <Modal title="Project Queue" open={showQueue} onOpenChange={setShowQueue}>
         <Modal.Content>
+          <Text style={text}>{currentRun?.status === "running" ? `Running · ${works.data?.find(work => work.id === currentRun.workId)?.title ?? currentRun.workId}` : "No Mission running"}</Text>
+          {queueQuery.data?.paused ? <Text style={muted}>{queueQuery.data.paused}</Text> : null}
+          {!queueQuery.data?.paused && queueQuery.data?.waiting ? <Text style={muted}>{queueQuery.data.waiting}</Text> : null}
+          {queueError || queueQuery.error ? <Text style={{ color: theme.colors.statusDanger }}>{queueError || String(queueQuery.error)}</Text> : null}
+          {queueQuery.data?.entries.map((entry, index) => <View key={entry.id} style={{ gap: 6, borderBottomWidth: 1, borderColor: theme.colors.border, paddingBottom: 8 }}>
+            <Text style={{ ...text, fontWeight: "600" }}>{index + 1}. {entry.title} · {entry.status === "needs-review" ? "Needs review" : entry.status === "dispatching" ? "Dispatching" : "Queued"}</Text>
+            {entry.reason ? <Text style={muted}>{entry.reason}</Text> : null}
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {button("Move up", () => queueAction.mutate({ kind: "up", entryId: entry.id }), index === 0 || queueAction.isPending || entry.status === "dispatching")}
+              {button("Move down", () => queueAction.mutate({ kind: "down", entryId: entry.id }), index === (queueQuery.data?.entries.length ?? 0) - 1 || queueAction.isPending || entry.status === "dispatching")}
+              {button("Remove", () => queueAction.mutate({ kind: "remove", entryId: entry.id }), queueAction.isPending || entry.status === "dispatching")}
+            </View>
+          </View>)}
+          {button(queueQuery.data?.paused ? "Resume Queue" : "Pause Queue", () => queueAction.mutate({ kind: queueQuery.data?.paused ? "resume" : "pause" }), queueAction.isPending)}
+          {button("Close", () => setShowQueue(false))}
+        </Modal.Content>
+      </Modal>
+      <Modal title="Review Mission / Plan" open={!!launchReview} onOpenChange={open => { if (!open && !launch.isPending && !queueAction.isPending) { setLaunchReview(null); setReassessment(null); } }}>
+        <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 16, gap: 12 }}>
           {launchReview ? <>
             <Text style={{ ...text, fontSize: 18, fontWeight: "600" }}>{launchReview.title}</Text>
-            <Text style={muted}>1. Work Item · {boundWork === launchReview.id ? "Bound" : "Will be linked to the current agent"}</Text>
-            <Text style={muted}>2. Mission · {launchReview.mission?.proposal ? "Review and confirm" : "Confirmed"}</Text>
-            {(() => {
-              const objective = launchReview.mission?.proposal ?? launchReview.mission?.confirmed?.at(-1);
-              return objective ? <View style={{ gap: 8 }}>
-                <Text style={text}>{objective.objective}</Text>
-                {([["Constraints", objective.constraints], ["Non-goals", objective.non_goals], ["Decisions", objective.decisions]] as const).map(([label, values]) => values?.length ? <View key={label} style={{ gap: 3 }}>
-                  <Text style={{ ...text, fontWeight: "600" }}>{label}</Text>
-                  {values.map((value, index) => <Text key={index} style={text}>• {value}</Text>)}
-                </View> : null)}
-                <Text style={{ ...text, fontWeight: "600" }}>Acceptance criteria</Text>
-                {objective.acceptance.map(criterion => <Text key={criterion.id} style={text}>{criterion.id} · {criterion.text}</Text>)}
-              </View> : null;
-            })()}
-            <Text style={muted}>3. Execution · {preference.data ? "Automatic continuation enabled" : "One turn at a time"}</Text>
+            <Text style={muted}>Revision {launchReview.revision} · {launchReview.mission?.proposal ? "Proposed changes" : "Confirmed"}</Text>
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 16, paddingBottom: 16 }}>
+            <MissionReviewDetails work={launchReview} review={reviewQuery.isFetching ? undefined : reviewQuery.data} theme={theme} />
+            {reviewQuery.error ? <Text style={{ color: theme.colors.statusDanger }}>{String(reviewQuery.error)}</Text> : null}
+            <Text style={muted}>Execution · {preference.data ? "Automatic continuation enabled" : "One turn at a time"}</Text>
             {launchReview.mission?.proposal ? <Text style={muted}>Confirming replaces the current objective and clears previous acceptance evidence. Execution requires a separate Start.</Text> : null}
+            {!launchReview.mission?.proposal && reassessment === null ? <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: freshSession }} onPress={() => setFreshSession(value => !value)} style={{ paddingVertical: 8 }}>
+              <Text style={text}>{freshSession ? "☑" : "☐"} Use a new session for this queued Mission (existing unfinished Mission sessions are retained)</Text>
+            </Pressable> : null}
             {reassessment !== null ? <>
               <Text style={muted}>Describe what changed. The Orchestrator will verify prerequisites and retain any unresolved blockers.</Text>
               <TextInput multiline value={reassessment} onChangeText={setReassessment} style={{ ...text, minHeight: 80, padding: 8, borderWidth: 1, borderColor: theme.colors.border }} />
             </> : null}
+            </ScrollView>
             {launchError ? <Text style={{ color: theme.colors.statusDanger }}>{launchError}</Text> : null}
+            {queueError ? <Text style={{ color: theme.colors.statusDanger }}>{queueError}</Text> : null}
             {!launchReview.mission?.proposal && executionBlocker ? <Text style={{ color: theme.colors.statusWarning }}>{executionBlocker}</Text> : null}
-            {button(launch.isPending ? "Please wait…" : launchReview.mission?.proposal ? "Confirm Mission" : reassessment !== null ? "Reassess & resume" : "Start Mission", () => launch.mutate(launchReview.mission?.proposal ? "confirm" : "start"), launch.isPending || (launchReview.mission?.proposal && agentStatus !== "idle") || missionRun?.status === "running" || !!missionRun?.cleanupPending || (!launchReview.mission?.proposal && !!executionBlocker) || (reassessment !== null && !reassessment.trim()))}
-            {button("Close", () => { setLaunchReview(null); setReassessment(null); }, launch.isPending)}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end" }}>
+              {button("Cancel", () => { setLaunchReview(null); setReassessment(null); }, launch.isPending || queueAction.isPending)}
+              {button(launch.isPending ? "Please wait…" : launchReview.mission?.proposal ? "Confirm" : reassessment !== null ? "Reassess & resume" : "Start now", () => launch.mutate(launchReview.mission?.proposal ? "confirm" : "start"), launch.isPending || reviewQuery.isFetching || !!reviewQuery.error || reviewQuery.data?.work.revision !== launchReview.revision || (launchReview.mission?.proposal && agentStatus !== "idle") || missionRun?.status === "running" || !!missionRun?.cleanupPending || (!launchReview.mission?.proposal && !!executionBlocker) || (reassessment !== null && !reassessment.trim()))}
+              {!launchReview.mission?.proposal && reassessment === null ? button("Add to Queue", () => queueAction.mutate({ kind: "add", workId: launchReview.id, fingerprint: reviewQuery.data!.fingerprint, freshSession }), queueAction.isPending || launch.isPending || reviewQuery.isFetching || !!reviewQuery.error || !reviewQuery.data || reviewQuery.data.work.revision !== launchReview.revision || !!reviewQuery.data.blocker || executingWork(launchReview.id)) : null}
+            </View>
           </> : null}
         </Modal.Content>
       </Modal>

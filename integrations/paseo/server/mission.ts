@@ -11,6 +11,12 @@ import { checkPrimaryPolicy, checkWorkerPolicy } from "./permissions";
 import { hasBlockedRemainingTasks, missionStartBlocker, waitingForManualChecks } from "../shared/mission-state";
 import { assertStoppedTeam, beginTeamStop, endTeamStop, projectExecutions, projectExecutionSerial, stopNativeTeam, teamKey, teamSerial, teamStopping } from "./team-stop";
 import { deploymentNodes, inspectTeam, recoverRole, resolveHealthRoot, roleHealth } from "./team-health";
+import { missionQueueRpc, missionReviewRpc } from "../shared/contract";
+import { authorizeEntry, queuedProjects, readMissionQueue, reviewMission, saveMissionQueue } from "./mission-queue";
+import { execFileSync } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
+const executionTeamKey = "ramblings-paseo.execution-team";
+const executionHistoryKey = "ramblings-paseo.execution-history";
 
 function validateModel(agent: PaseoAgent) {
   const saved = agent.metadata?.[roleConfigKey];
@@ -48,6 +54,257 @@ export function registerMissionExecution(server: PluginServerContext) {
   const locks = new Map<string, Promise<unknown>>();
   const runtimeId = randomUUID();
   let stopped = false;
+  let queueTimer: ReturnType<typeof setInterval> | undefined;
+  let reconcilingQueues = false;
+  const permissionDenials = new Map<string, number>();
+  function loadQueue(projectId: string) {
+    const queue = readMissionQueue(projectId);
+    if (queue.runtimeId !== runtimeId && queue.entries.length) {
+      queue.paused = queue.paused ?? "Service restarted; review the queue and resume explicitly";
+      delete queue.waiting;
+      queue.runtimeId = runtimeId;
+      saveMissionQueue(projectId, queue);
+    }
+    return queue;
+  }
+  async function queueAgent(agentId: string, paseo: PaseoApi) {
+    const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!agent || agent.archivedAt || !["conductor", "orchestrator"].includes(String(agent.metadata?.[roleKey])))
+      throw new Error("Select a Ramblings Conductor or Orchestrator");
+    return agent;
+  }
+  function queueTeam(agent: PaseoAgent) {
+    if (!agent.metadata?.[projectTeamKey]) return readTeam();
+    const team = readProjectTeam(agent.cwd);
+    if (!team.overridden || team.id !== agent.metadata[projectTeamKey])
+      throw new Error("Selected project team is unavailable");
+    return team.nodes;
+  }
+  function assertReviewed(agent: PaseoAgent, workId: string, fingerprint?: string, revision?: number, reassessment = false) {
+    const review = fingerprint ? reviewMission(agent.cwd, workId, queueTeam(agent), agent.metadata?.[projectTeamKey]) : undefined;
+    if (review && review.fingerprint !== fingerprint)
+      throw new Error("Mission, Plan or team changed; review again");
+    if (revision !== undefined) {
+      const work = review?.work ?? showWork(agent.cwd, workId);
+      if (work.revision !== revision || missionStartBlocker(work, reassessment))
+        throw new Error("Mission eligibility changed; review again");
+    }
+  }
+  server.handle(missionReviewRpc, async ({ agentId, workId }, { paseo }) => {
+    const agent = await queueAgent(agentId, paseo);
+    return reviewMission(agent.cwd, workId, queueTeam(agent), agent.metadata?.[projectTeamKey]);
+  });
+  server.handle(missionQueueRpc, async ({ agentId, action }, { paseo }) =>
+    projectStart(agentId, paseo, async () => {
+      const agent = await queueAgent(agentId, paseo);
+      const id = projectIdentity(agent.cwd).id;
+      const queue = loadQueue(id);
+      watchQueues(paseo);
+      if (action.kind === "read") return queue;
+      if (action.kind === "add") {
+        const executions = await projectExecutions(agent.cwd, paseo);
+        const running = executions.filter(candidate => runOf(candidate)?.status === "running" || runOf(candidate)?.pendingPermissionIds?.length || runOf(candidate)?.cleanupPending).map(candidate => runOf(candidate)!.id);
+        if (executions.some(candidate => runOf(candidate)?.status === "running" && runOf(candidate)?.workId === action.workId))
+          throw new Error("This Mission is already running");
+        queue.observedRunIds ??= executions.map(candidate => runOf(candidate)!.id);
+        queue.watchedRunIds = [...new Set([...(queue.watchedRunIds ?? []), ...running])];
+        const entry = authorizeEntry(agent.cwd, agentId, action.workId, action.fingerprint, queueTeam(agent), agent.metadata?.[projectTeamKey]);
+        if (action.freshSession) entry.freshSession = true;
+        const existing = queue.entries.findIndex(candidate => candidate.workId === entry.workId);
+        if (existing >= 0) {
+          if (queue.entries[existing].status === "dispatching") throw new Error("Resolve the pending dispatch first");
+          queue.entries[existing] = entry;
+        } else {
+          queue.entries.push(entry);
+        }
+      } else if (action.kind === "pause") {
+        queue.paused = "User paused the project queue";
+      } else if (action.kind === "resume") {
+        const executions = await projectExecutions(agent.cwd, paseo);
+        for (const entry of queue.entries.filter(entry => entry.status === "dispatching")) {
+          const matching = executions.filter(candidate => runOf(candidate)?.id === entry.id && runOf(candidate)?.workId === entry.workId);
+          if (matching.length > 1) throw new Error("Multiple matching dispatch sessions; resolve them first");
+          if (matching.length === 1 && runOf(matching[0])?.dispatchAccepted)
+            queue.entries = queue.entries.filter(candidate => candidate.id !== entry.id);
+          else {
+            for (const candidate of executions) await assertStoppedTeam(candidate, paseo);
+            entry.status = "needs-review";
+            entry.reason = "Previous dispatch could not be verified; review again";
+          }
+        }
+        queue.observedRunIds = executions.map(candidate => runOf(candidate)!.id);
+        queue.watchedRunIds = executions.filter(candidate => runOf(candidate)?.status === "running").map(candidate => runOf(candidate)!.id);
+        delete queue.paused;
+      } else if ("entryId" in action) {
+        const index = queue.entries.findIndex(entry => entry.id === action.entryId);
+        if (index < 0) throw new Error("Queue changed; refresh and review");
+        if (queue.entries[index].status === "dispatching") throw new Error("Resolve the pending dispatch first");
+        if (action.kind === "remove") queue.entries.splice(index, 1);
+        else {
+          const to = index + (action.kind === "up" ? -1 : 1);
+          if (to >= 0 && to < queue.entries.length && queue.entries[to].status !== "dispatching")
+            [queue.entries[index], queue.entries[to]] = [queue.entries[to], queue.entries[index]];
+        }
+      }
+      queue.runtimeId = runtimeId;
+      saveMissionQueue(id, queue);
+      return queue;
+    }),
+  );
+  function watchQueues(paseo: PaseoApi) {
+    if (stopped || queueTimer) return;
+    queueTimer = setInterval(async () => {
+      if (reconcilingQueues) return;
+      reconcilingQueues = true;
+      try { await reconcileQueues(paseo); }
+      finally { reconcilingQueues = false; }
+    }, 1500);
+    queueTimer.unref();
+  }
+  async function reconcileQueues(paseo: PaseoApi) {
+    if (stopped) return;
+    for (const projectId of queuedProjects()) {
+      try {
+        const snapshot = readMissionQueue(projectId);
+        if (!snapshot.entries.length || snapshot.paused) continue;
+        await teamSerial(`project:${projectId}`, async () => {
+          if (stopped) return;
+          const queue = loadQueue(projectId);
+          if (queue.paused || !queue.entries.length) return;
+          if (permissionDenials.has(projectId)) return;
+          delete queue.waiting;
+          const entry = queue.entries.find(candidate => existsSync(candidate.cwd) && projectIdentity(candidate.cwd).id === projectId);
+          if (!entry) {
+            for (const candidate of queue.entries) {
+              if (candidate.status === "dispatching") {
+                queue.paused = "Dispatch checkout unavailable; inspect previous result";
+                break;
+              }
+              candidate.status = "needs-review";
+              candidate.reason = "Checkout unavailable or project identity changed";
+            }
+            saveMissionQueue(projectId, queue);
+            return;
+          }
+          const executions = await projectExecutions(entry.cwd, paseo, true);
+          const runs = executions.flatMap(agent => {
+            const run = runOf(agent);
+            return run ? [{ agent, run }] : [];
+          });
+          const pending = queue.entries.find(candidate => candidate.status === "dispatching");
+          if (pending) {
+            const matches = runs.filter(({ run }) => run.id === pending.id && run.workId === pending.workId);
+            if (matches.length !== 1 || !matches[0].run.dispatchAccepted) {
+              queue.paused = "Previous dispatch outcome is unknown; inspect native sessions before continuing";
+              saveMissionQueue(projectId, queue);
+              return;
+            }
+            queue.entries = queue.entries.filter(candidate => candidate.id !== pending.id);
+            queue.watchedRunIds = [...new Set([...(queue.watchedRunIds ?? []), pending.id])];
+          }
+          const observed = new Set(queue.observedRunIds ?? []);
+          const watched = new Set(queue.watchedRunIds ?? []);
+          for (const { run } of runs) {
+            if (!observed.has(run.id) || run.status === "running") watched.add(run.id);
+            observed.add(run.id);
+          }
+          queue.observedRunIds = [...observed];
+          queue.watchedRunIds = [...watched];
+          if ([...watched].some(id => !runs.some(({ run }) => run.id === id))) {
+            queue.paused = "Previous Mission execution is unavailable; inspect native sessions before continuing";
+            saveMissionQueue(projectId, queue);
+            return;
+          }
+          for (const { agent, run } of runs) {
+            if (!watched.has(run.id)) continue;
+            if (agent.pendingPermissions.length || run.pendingPermissionIds?.length) {
+              queue.waiting = "Waiting for native permission decision";
+              saveMissionQueue(projectId, queue);
+              return;
+            }
+            if (run.status === "running" && run.runtimeId !== runtimeId && agent.status !== "running" &&
+                !agent.activeTurn && !agent.backgroundWork?.count) {
+              const handle = paseo.agents.ref(agent.id);
+              await serial(agent.id, async () => {
+                const latest = (await handle.refresh())?.agent;
+                const latestRun = latest && runOf(latest);
+                if (latest && latestRun?.id === run.id && latestRun.status === "running" && latestRun.runtimeId !== runtimeId)
+                  await recover(handle, latest, latestRun);
+              });
+              queue.waiting = "Reconciling interrupted Mission execution";
+              saveMissionQueue(projectId, queue);
+              return;
+            }
+            if (run.status === "running" || run.cleanupPending) {
+              queue.waiting = run.cleanupPending ? "Waiting for continuation cleanup" : "Waiting for the running Mission to stop";
+              saveMissionQueue(projectId, queue);
+              return;
+            }
+            if (run.status !== "completed" && !(run.status === "paused" && !run.permissionDenied &&
+                (run.queueAdvance || ["Remaining checklist tasks are blocked", "Waiting for user verification"].includes(run.reason ?? "")))) {
+              queue.paused = run.reason ?? "Previous Mission stopped; review and resume the queue";
+              saveMissionQueue(projectId, queue);
+              return;
+            }
+            watched.delete(run.id);
+          }
+          queue.watchedRunIds = [...watched];
+          for (const agent of executions) {
+            try { await assertStoppedTeam(agent, paseo); }
+            catch (error) { queue.waiting = String(error); saveMissionQueue(projectId, queue); return; }
+          }
+          for (const candidate of queue.entries) {
+            if (candidate.status !== "queued") continue;
+            let source: PaseoAgent;
+            let review: ReturnType<typeof reviewMission>;
+            try {
+              source = await queueAgent(candidate.agentId, paseo);
+              if (source.cwd !== candidate.cwd || projectIdentity(candidate.cwd).id !== projectId) throw new Error("Execution directory or project changed");
+              review = reviewMission(candidate.cwd, candidate.workId, queueTeam(source), source.metadata?.[projectTeamKey]);
+              if (review.blocker || review.fingerprint !== candidate.fingerprint)
+                throw new Error(review.blocker ?? "Mission, Plan or team changed");
+              if (review.work.worktree && (!existsSync(review.work.worktree) || projectIdentity(review.work.worktree).id !== projectId))
+                throw new Error("Bound worktree unavailable or project identity changed");
+            } catch (error) {
+              candidate.status = "needs-review";
+              candidate.reason = String(error);
+              continue;
+            }
+            try {
+              const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: review.work.worktree ?? candidate.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+              if (dirty.trim()) throw new Error("Uncommitted changes in the next Mission checkout");
+            } catch (error) {
+              if (!String(error).includes("not a git repository")) {
+                queue.paused = String(error);
+                saveMissionQueue(projectId, queue);
+                return;
+              }
+            }
+            candidate.status = "dispatching";
+            if (permissionDenials.has(projectId)) return;
+            saveMissionQueue(projectId, queue);
+            try {
+              const executionId = await handoff(candidate.agentId, candidate.workId, review.work.revision, paseo, undefined, candidate.id, candidate.fingerprint, candidate.freshSession);
+              const started = (await paseo.agents.ref(executionId).refresh())?.agent;
+              if (!started || runOf(started)?.id !== candidate.id || !runOf(started)?.dispatchAccepted)
+                throw new Error("Native dispatch identity could not be verified");
+              queue.entries = queue.entries.filter(item => item.id !== candidate.id);
+              queue.watchedRunIds = [...new Set([...queue.watchedRunIds!, candidate.id])];
+              queue.observedRunIds = [...new Set([...(queue.observedRunIds ?? []), candidate.id])];
+              saveMissionQueue(projectId, queue);
+            } catch (error) {
+              queue.paused = `Dispatch interrupted: ${String(error)}`;
+              saveMissionQueue(projectId, queue);
+            }
+            return;
+          }
+          saveMissionQueue(projectId, queue);
+        });
+      } catch (error) {
+        console.error("Mission queue reconciliation failed", error);
+      }
+    }
+  }
   server.handle(teamHealthRpc, async ({ agentId }, { paseo }) => {
     const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
     if (!agent) throw new Error("Agent unavailable");
@@ -170,16 +427,19 @@ export function registerMissionExecution(server: PluginServerContext) {
     }
   }
 
-  async function dispatch(agent: PaseoAgentHandle, run: MissionRun, reassessment?: string) {
+  async function dispatch(agent: PaseoAgentHandle, run: MissionRun, reassessment?: string, binding?: Parameters<PaseoAgentHandle["setMetadata"]>[0], validate?: () => void) {
     return teamSerial(teamKey({ id: agent.id }), async () => {
+      validate?.();
       run = { ...run, continuationMessageId: randomUUID(), activeTurnId: undefined };
-      await save(agent, run);
+      await agent.setMetadata({ ...binding, [missionRunKey]: run });
       try {
+        validate?.();
         if (stopped || teamStopping(teamKey({ id: agent.id }))) throw new Error("Mission execution is stopping");
         await agent.send(executionPrompt(run.workId, reassessment), { activeTurnBehavior: "queue", messageId: run.continuationMessageId });
       } catch (error) {
         return stopContinuation(agent, run, "paused", `Continuation failed: ${String(error)}`);
       }
+      if (run.dispatchAccepted === false) return save(agent, { ...run, dispatchAccepted: true });
       return run;
     });
   }
@@ -241,7 +501,7 @@ export function registerMissionExecution(server: PluginServerContext) {
     return stopContinuation(handle, run, "paused", "Execution interrupted; inspect native session and resume explicitly");
   }
 
-  server.handle(missionControlRpc, async ({ agentId, action, workId, revision, runId, reassessment }, { paseo }) => {
+  server.handle(missionControlRpc, async ({ agentId, action, workId, revision, runId, reassessment, fingerprint }, { paseo }) => {
     const starting = action === "start" || action === "reassess";
     const control = () => serial(agentId, async () => {
       const handle = paseo.agents.ref(agentId);
@@ -266,9 +526,15 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (!starting) {
         if (!previous || previous.status === "completed" || (previous.status === "cancelled" && (action !== "cancel" || !previous.cleanupPending)))
           throw new Error("No unfinished Mission run");
+        const projectId = projectIdentity(agent.cwd).id;
+        const queue = readMissionQueue(projectId);
+        if (queue.entries.length) {
+          queue.paused = action === "cancel" ? "User requested Mission cancellation" : "User requested Mission pause";
+          saveMissionQueue(projectId, queue);
+        }
         return action === "cancel"
           ? teamSerial(teamKey(agent), () => settle(handle, agent, previous, "cancelled", "User requested cancel", paseo))
-          : settle(handle, agent, previous, "paused", "User requested pause", paseo);
+          : settle(handle, agent, { ...previous, queueAdvance: false }, "paused", "User requested pause", paseo);
       }
       if (agent.metadata?.[roleKey] !== "orchestrator") throw new Error("Select an Orchestrator agent");
       if (agent.metadata?.[retiredExecutionKey]) throw new Error("This execution was replaced; use the current Orchestrator");
@@ -279,6 +545,8 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (agent.status !== "idle" || agent.pendingPermissions.length) throw new Error("Wait until the agent is idle");
       if (!workId || agent.metadata?.[workKey] !== workId) throw new Error("Bind the Mission Work Item first");
       const work = showWork(agent.cwd, workId);
+      if (work.worktree && realpathSync(work.worktree) !== realpathSync(agent.cwd))
+        throw new Error("Start from the Mission's bound checkout");
       if (action === "reassess" && revision === undefined)
         throw new Error("Review the current Work Item revision before reassessment");
       if (revision !== undefined && work.revision !== revision)
@@ -296,9 +564,10 @@ export function registerMissionExecution(server: PluginServerContext) {
           throw new Error("Resume the original Mission execution instead of creating another run");
       }
       await assertStoppedTeam(agent, paseo);
+      assertReviewed(agent, workId, fingerprint, work.revision, action === "reassess");
       return dispatch(handle, { id: randomUUID(), runtimeId, workId, status: "running", revision: work.revision, confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0 }, action === "reassess" ? reassessment : undefined);
     });
-    return starting ? projectStart(agentId, paseo, control) : control();
+    return projectStart(agentId, paseo, control);
   });
 
   server.handle(activatePresetRpc, async ({ agentId, project }, { paseo }) =>
@@ -451,13 +720,13 @@ export function registerMissionExecution(server: PluginServerContext) {
     })),
   );
 
-  server.handle(missionHandoffRpc, async ({ agentId, workId, revision, reassessment }, { paseo }) =>
-    projectStart(agentId, paseo, () => serial(agentId, async () => {
+  async function handoff(agentId: string, workId: string, revision: number, paseo: PaseoApi, reassessment?: string, dispatchId?: string, fingerprint?: string, freshSession?: boolean) {
+    return serial(agentId, async () => {
       const parent = paseo.agents.ref(agentId);
       const agent = (await parent.refresh())?.agent;
       const role = agent?.metadata?.[roleKey];
       if (!agent || agent.archivedAt || !["conductor", "orchestrator"].includes(String(role)) ||
-          (role === "conductor" && agent.metadata?.[workKey] !== workId))
+          (role === "conductor" && agent.metadata?.[workKey] !== workId && !dispatchId))
         throw new Error("Bind the Work Item to a Conductor or select an Orchestrator");
       if ((role === "conductor" ? agent.status !== "idle" : !["idle", "closed", "error"].includes(agent.status)) || agent.pendingPermissions.length)
         throw new Error("Wait until the current agent is idle");
@@ -468,6 +737,13 @@ export function registerMissionExecution(server: PluginServerContext) {
         throw new Error("No blocked task to reassess");
       if (work.revision !== revision || missionStartBlocker(work, !!reassessment))
         throw new Error("Review the current confirmed Mission before starting execution");
+      const targetCwd = work.worktree ? realpathSync(work.worktree) : agent.cwd;
+      if (projectIdentity(targetCwd).id !== projectIdentity(agent.cwd).id)
+        throw new Error("Execution checkout belongs to another project");
+      const checkDenials = () => {
+        if (dispatchId && permissionDenials.has(projectIdentity(agent.cwd).id))
+          throw new Error("Native permission denial is being reconciled");
+      };
       const parentId = agent.labels?.["paseo.parent-agent-id"];
       const owner = role === "conductor" ? agent : parentId ? (await paseo.agents.ref(parentId).refresh())?.agent : undefined;
       const conductor = owner?.metadata?.[roleKey] === "conductor" && !owner.archivedAt &&
@@ -483,8 +759,31 @@ export function registerMissionExecution(server: PluginServerContext) {
         !candidate.metadata?.[retiredExecutionKey] && runOf(candidate)?.workId === workId)
         .map(candidate => [candidate.id, candidate])).values()];
       if (matching.length > 1) throw new Error("Multiple execution sessions match this Mission; review the original session before resuming");
-      let existing = matching[0] ?? (safeLinked && !safeLinked.archivedAt &&
+      let existing: PaseoAgent | undefined = matching[0] ?? (!freshSession && safeLinked && !safeLinked.archivedAt &&
         !safeLinked.metadata?.[retiredExecutionKey] && !runOf(safeLinked) ? safeLinked : undefined);
+      const selectedTeam = queueTeam(agent);
+      if (existing && realpathSync(existing.cwd) !== realpathSync(targetCwd)) {
+        if (runOf(existing)) throw new Error("Original execution uses a different checkout; review from that checkout");
+        existing = undefined;
+      }
+      if (dispatchId && !existing && !freshSession) {
+        const completed = safeLinked ?? (role === "orchestrator" ? agent : undefined);
+        const previous = completed && runOf(completed);
+        const usage = completed?.lastUsage;
+        const contextFull = usage?.contextWindowMaxTokens !== undefined && usage.contextWindowUsedTokens !== undefined &&
+          usage.contextWindowUsedTokens >= usage.contextWindowMaxTokens;
+        const contextWarning = completed?.sessionMetrics?.some(metric =>
+          /context/i.test(metric.label) && ["warning", "danger"].includes(metric.tone ?? ""));
+        if (completed && previous?.status === "completed" && !completed.archivedAt && !contextFull && !contextWarning &&
+            !completed.metadata?.[retiredExecutionKey] && completed.status === "idle" &&
+            completed.cwd === targetCwd &&
+            (completed.metadata?.[projectTeamKey] ?? null) === (agent.metadata?.[projectTeamKey] ?? null) &&
+            JSON.stringify(completed.metadata?.[executionTeamKey]) === JSON.stringify(selectedTeam) &&
+            showWork(completed.cwd, previous.workId).status === "completed") {
+          const health = await inspectTeam(completed, paseo);
+          if (!health.partial) existing = completed;
+        }
+      }
       if (existing?.workspaceId) {
         const workspace = await paseo.workspaces.ref(existing.workspaceId).refresh();
         if (workspace?.archivingAt) throw new Error("Wait for the implementation workspace to finish archiving");
@@ -502,10 +801,21 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (team && (team.id !== projectTeam || !team.overridden))
         throw new Error("Selected project team is unavailable");
       const node = existing && runOf(existing) ? validateModel(existing) : roleNode("orchestrator", team?.nodes);
-      await checkWorkerPolicy(node, agent.cwd, paseo);
+      await checkWorkerPolicy(node, targetCwd, paseo);
+      if (dispatchId) {
+        for (const configured of selectedTeam.filter(node => node.role !== "conductor" && node.provider && node.model))
+          await checkWorkerPolicy(roleNode(configured.role, selectedTeam), targetCwd, paseo);
+        if (JSON.stringify(node) !== JSON.stringify(roleNode("orchestrator", selectedTeam)))
+          throw new Error("Original execution uses a different role configuration; review before resuming");
+        if (existing && ((existing.metadata?.[projectTeamKey] ?? null) !== (team?.id ?? null) ||
+            (existing.metadata?.[executionTeamKey] && JSON.stringify(existing.metadata[executionTeamKey]) !== JSON.stringify(selectedTeam)) ||
+            (await inspectTeam(existing, paseo)).partial))
+          throw new Error("Original execution team differs from the reviewed team; resolve team health first");
+      }
       await assertProjectAvailable(agent, existing?.id, paseo);
       const run: MissionRun = {
-        id: randomUUID(), runtimeId, workId, status: "running", revision,
+        id: dispatchId ?? randomUUID(), runtimeId, workId, status: "running", revision,
+        ...(dispatchId ? { dispatchAccepted: false } : {}),
         confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0,
         continuationMessageId: randomUUID(),
       };
@@ -523,37 +833,53 @@ export function registerMissionExecution(server: PluginServerContext) {
               (node.modeId && current.currentModeId !== node.modeId) ||
               (!previous && (current.metadata?.[projectTeamKey] ?? null) !== (team?.id ?? null)))
             throw new Error("The deployed Orchestrator is busy or uses a different preset");
-          if (previous && previous.workId !== workId)
+          if (previous && previous.workId !== workId &&
+              (!dispatchId || previous.status !== "completed" || showWork(current.cwd, previous.workId).status !== "completed"))
             throw new Error("The associated execution belongs to another Mission");
           const queue = await handle.queue.list();
           if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
-          await handle.setMetadata({ [workKey]: workId });
-          await dispatch(handle, run, reassessment);
+          assertReviewed(agent, workId, fingerprint, revision, !!reassessment);
+          checkDenials();
+          const history = z.array(missionRunSchema).safeParse(current.metadata?.[executionHistoryKey]).data ?? [];
+          await dispatch(handle, run, reassessment, { [workKey]: workId, [executionTeamKey]: selectedTeam,
+            ...(previous && previous.workId !== workId ? { [executionHistoryKey]: [...history, previous] } : {}) },
+            () => { assertReviewed(agent, workId, fingerprint, revision, !!reassessment); checkDenials(); });
           await conductor?.setMetadata({ [executionAgentKey]: handle.id });
           return handle.id;
         };
         return existing.id === agentId ? resume() : serial(existing.id, resume);
       }
       const executionWorkspace = await paseo.workspaces.create({
-        source: { kind: "directory", path: agent.cwd },
+        source: { kind: "directory", path: targetCwd },
         callerAgentId: agentId,
         title: `Implementation — ${work.title}`,
-        idempotencyKey: `ramblings-implementation:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}`,
+        idempotencyKey: `ramblings-implementation:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}${dispatchId ? `:${dispatchId}` : ""}`,
       });
+      assertReviewed(agent, workId, fingerprint, revision, !!reassessment);
+      checkDenials();
       const child = await executionWorkspace.agents.create({
         ...(conductor ? { parent: conductor } : {}), title: `Orchestrator — ${work.title}`,
-        idempotencyKey: `ramblings-mission:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}`,
+        idempotencyKey: `ramblings-mission:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}${dispatchId ? `:${dispatchId}` : ""}`,
         config: { provider: `${node.provider}/${node.model}`, ...(node.modeId ? { modeId: node.modeId } : {}) },
         metadata: {
           [roleKey]: node.role, [roleConfigKey]: node, [workKey]: workId,
-          [missionRunKey]: run, ...(team ? { [projectTeamKey]: team.id } : {}),
+          [missionRunKey]: run, [executionTeamKey]: selectedTeam, ...(team ? { [projectTeamKey]: team.id } : {}),
         },
         clientMessageId: run.continuationMessageId,
         prompt: executionPrompt(workId, reassessment),
       });
+      if (dispatchId) await serial(child.id, async () => {
+        const current = (await child.refresh())?.agent;
+        const nativeRun = current && runOf(current);
+        if (!nativeRun || nativeRun.id !== dispatchId) throw new Error("Native dispatch identity changed");
+        await save(child, { ...nativeRun, dispatchAccepted: true });
+      });
       await conductor?.setMetadata({ [executionAgentKey]: child.id });
       return child.id;
-    })),
+    });
+  }
+  server.handle(missionHandoffRpc, async ({ agentId, workId, revision, reassessment, fingerprint }, { paseo }) =>
+    projectStart(agentId, paseo, () => handoff(agentId, workId, revision, paseo, reassessment, undefined, fingerprint)),
   );
 
   // Lifecycle operations are serialized with every Mission start in this project.
@@ -638,7 +964,7 @@ export function registerMissionExecution(server: PluginServerContext) {
     })),
   );
 
-  server.handle(missionConfirmRpc, async ({ agentId, workId, revision }, { paseo }) =>
+  server.handle(missionConfirmRpc, async ({ agentId, workId, revision, fingerprint }, { paseo }) =>
     projectStart(agentId, paseo, () => serial(agentId, async () => {
       const handle = paseo.agents.ref(agentId);
       const agent = (await handle.refresh())?.agent;
@@ -649,7 +975,10 @@ export function registerMissionExecution(server: PluginServerContext) {
         throw new Error("Pause execution and wait until the agent is idle");
       const queue = await handle.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
-      const confirm = () => workSchema.parse(core(["mission", "confirm", workId, "--revision", String(revision), "--project", agent.cwd], agent.cwd)).revision;
+      const confirm = () => {
+        assertReviewed(agent, workId, fingerprint);
+        return workSchema.parse(core(["mission", "confirm", workId, "--revision", String(revision), "--project", agent.cwd], agent.cwd)).revision;
+      };
       if (agent.metadata?.[roleKey] === "orchestrator") await assertStoppedTeam(agent, paseo);
       for (const execution of await projectExecutions(agent.cwd, paseo))
         if (execution.id !== agentId && runOf(execution)?.workId === workId) await assertStoppedTeam(execution, paseo);
@@ -673,6 +1002,7 @@ export function registerMissionExecution(server: PluginServerContext) {
   );
 
   server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
+    watchQueues(paseo);
     const eventRun = runOf(agent);
     if (eventRun?.status !== "running" && !eventRun?.pendingPermissionIds?.length) return;
     await serial(agent.id, async () => {
@@ -688,6 +1018,7 @@ export function registerMissionExecution(server: PluginServerContext) {
   });
 
   server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
+    watchQueues(paseo);
     const eventRun = runOf(agent);
     if (!turnId || eventRun?.status !== "running") return;
     await serial(agent.id, async () => {
@@ -720,6 +1051,38 @@ export function registerMissionExecution(server: PluginServerContext) {
   });
 
   server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, { paseo }) => {
+    watchQueues(paseo);
+    if (resolution.behavior === "deny" && agent.metadata[roleKey] !== "orchestrator") {
+      // A collaborator's native denial must not be lost when the lead later
+      // reports a normal terminal boundary.
+      const id = projectIdentity(agent.cwd).id;
+      permissionDenials.set(id, (permissionDenials.get(id) ?? 0) + 1);
+      try {
+        await projectExecutionSerial(agent.cwd, async () => {
+          let current: PaseoAgent | undefined = (await paseo.agents.ref(agent.id).refresh())?.agent;
+          const seen = new Set<string>();
+          while (current && !seen.has(current.id)) {
+            seen.add(current.id);
+            if (current.metadata?.[roleKey] === "orchestrator") {
+              if (runOf(current) && projectIdentity(current.cwd).id === id) {
+                const queue = loadQueue(id);
+                if (queue.entries.length) {
+                  queue.paused = `Native collaborator permission denied (${agent.title || agent.id}); review before resuming`;
+                  saveMissionQueue(id, queue);
+                }
+              }
+              break;
+            }
+            const parent = current.labels?.["paseo.parent-agent-id"];
+            current = parent ? (await paseo.agents.ref(parent).refresh())?.agent : undefined;
+          }
+        });
+      } finally {
+        const remaining = (permissionDenials.get(id) ?? 1) - 1;
+        if (remaining) permissionDenials.set(id, remaining);
+        else permissionDenials.delete(id);
+      }
+    }
     const eventRun = runOf(agent);
     if (agent.metadata[roleKey] !== "orchestrator" || !eventRun) return;
     await serial(agent.id, async () => {
@@ -741,6 +1104,7 @@ export function registerMissionExecution(server: PluginServerContext) {
   });
 
   server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
+    watchQueues(paseo);
     if (agent.metadata[roleKey] !== "orchestrator" || !turnId || stopped) return;
     await serial(agent.id, async () => {
       const handle = paseo.agents.ref(agent.id);
@@ -817,11 +1181,13 @@ export function registerMissionExecution(server: PluginServerContext) {
       const run = current && runOf(current);
       if (!current || current.metadata?.[roleKey] !== "orchestrator" || run?.status !== "running")
         return { isError: true, text: "No running Mission for this agent" };
-      const result = await settle(handle, current, run, "paused", reason, paseo);
+      const work = showWork(current.cwd, run.workId);
+      const queueAdvance = !work.mission?.proposal && (hasBlockedRemainingTasks(work) || waitingForManualChecks(work));
+      const result = await settle(handle, current, { ...run, queueAdvance }, "paused", reason, paseo);
       return { text: `Mission ${result.status}${result.cleanupPending ? "; native queue cleanup pending" : ""}${result.reason ? ": " + result.reason : ""}` };
     }),
   });
-  return { pauseTool, cleanup: () => { stopped = true; } };
+  return { pauseTool, reconcileQueues, cleanup: () => { stopped = true; if (queueTimer) clearInterval(queueTimer); } };
 }
 
 function outcomeReason(outcome: PluginTurnOutcome) {

@@ -18,6 +18,7 @@ import {
   projectTeamKey,
 } from "./shared/contract";
 import { TeamPanel } from "./client/panel";
+import { MissionReviewScreen } from "./client/mission-review";
 
 function RolePicker({ theme, host }: PluginComposerItemProps) {
   const composer = useComposer();
@@ -106,19 +107,22 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
   );
 }
 export default function contribute(client: PluginClientContext) {
+  const openReview = (params: { agentId: string; workId: string; workspaceId: string }) =>
+    client.openScreen({ screenId: "mission-review", params });
+  client.addScreen({ id: "mission-review", title: "Review Mission / Plan", Component: MissionReviewScreen });
   client.addWorkspacePanel({
     id: "team",
     title: "Ramblings",
     icon: "Users",
     locations: ["explorer", "workspace"],
-    Component: TeamPanel,
+    Component: props => <TeamPanel {...props} openReview={openReview} />,
   });
   client.addAgentPanel({
     id: "work",
     title: "Ramblings Work",
     icon: "ListChecks",
     locations: ["explorer", "workspace"],
-    Component: TeamPanel,
+    Component: props => <TeamPanel {...props} openReview={openReview} />,
   });
   client.addCommandCenterItem({
     id: "open-team",

@@ -1,7 +1,8 @@
 import type { z } from "zod";
-import type { MissionRun, workSchema } from "./contract";
+import type { MissionRun, missionQueueSchema, workSchema } from "./contract";
 
 export type MissionWork = z.infer<typeof workSchema>;
+export type MissionQueue = z.infer<typeof missionQueueSchema>;
 
 export function hasBlockedRemainingTasks(work: MissionWork) {
   const tasks = work.checklist ?? [];
@@ -41,6 +42,26 @@ export function missionStatus(work: MissionWork, run?: MissionRun) {
   if (run?.workId === work.id && run.status === "cancelled") return "Cancelled";
   if (!missionStartBlocker(work)) return "Ready";
   return "Draft";
+}
+
+// Queue labels are presentation only; the existing Work Item and Run
+// precedence remains authoritative for running and terminal Missions.
+export function missionDisplayStatus(work: MissionWork, runs: MissionRun[], queue?: MissionQueue) {
+  const status = missionStatus(work, runs.find(run => run.workId === work.id));
+  const queued = queue?.entries.find(entry => entry.workId === work.id);
+  if (!queued || ["Running", "Cancellation pending", "Completed", "Archived"].includes(status)) return status;
+  return queued.status === "needs-review" ? "Needs review" : queued.status === "dispatching" ? "Dispatching" : "Queued";
+}
+
+export function missionProgress(work: MissionWork) {
+  const criteria = work.mission?.confirmed?.at(-1)?.acceptance ?? [];
+  const tasks = work.checklist ?? [];
+  return {
+    verified: criteria.filter(criterion => !!work.mission?.evidence?.[criterion.id]).length,
+    criteria: criteria.length,
+    settled: tasks.filter(task => ["completed", "skipped"].includes(task.status)).length,
+    tasks: tasks.length,
+  };
 }
 
 export function orderedMissions(works: MissionWork[], run?: MissionRun | MissionRun[]) {

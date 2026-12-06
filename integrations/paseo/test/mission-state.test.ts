@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { missionStartBlocker, missionStatus, orderedMissions, type MissionWork } from "../shared/mission-state";
+import { missionDisplayStatus, missionProgress, missionStartBlocker, missionStatus, orderedMissions, type MissionQueue, type MissionWork } from "../shared/mission-state";
 import type { MissionRun } from "../shared/contract";
 
 const objective = { objective: "Review a reference", acceptance: [{ id: "A1", text: "Reference reviewed" }] };
@@ -48,4 +48,34 @@ test("Blocked remaining tasks prevent start, but independent pending tasks remai
   const actionable = { ...blocked, checklist: [...blocked.checklist, { id: "T2", title: "Independent task", status: "pending" }] };
   assert.equal(missionStatus(actionable), "Ready");
   assert.equal(missionStartBlocker(actionable), undefined);
+});
+
+test("Mission display status uses matching execution and queue, with terminal and running precedence", () => {
+  const queue: MissionQueue = { entries: [{ id: "entry", workId: work.id, title: work.title, cwd: "/fixture", agentId: "agent", fingerprint: "review", status: "queued" }] };
+  const other = { ...run, workId: "other" };
+  assert.equal(missionDisplayStatus(work, [other]), "Ready");
+  assert.equal(missionDisplayStatus(work, [other], queue), "Queued");
+  assert.equal(missionDisplayStatus(work, [other, run], queue), "Running");
+  assert.equal(missionDisplayStatus(work, [{ ...run, status: "cancelled", cleanupPending: true }], queue), "Cancellation pending");
+  assert.equal(missionDisplayStatus(work, [other, { ...run, status: "paused" }]), "Paused");
+  assert.equal(missionDisplayStatus({ ...work, status: "completed" }, [other], queue), "Completed");
+  assert.equal(missionDisplayStatus({ ...work, status: "archived" }, [other], queue), "Archived");
+  queue.entries[0].status = "needs-review";
+  assert.equal(missionDisplayStatus(work, [other], queue), "Needs review");
+  queue.entries[0].status = "dispatching";
+  assert.equal(missionDisplayStatus(work, [other], queue), "Dispatching");
+});
+
+test("Mission progress counts current confirmed evidence and settled tasks only", () => {
+  const revised = {
+    ...work,
+    mission: { confirmed: [objective, { ...objective, acceptance: [{ id: "A2", text: "Current" }] }], evidence: { A1: "Historical", A2: "Verified" } },
+    checklist: [
+      { id: "T1", title: "Done", status: "completed" },
+      { id: "T2", title: "Skipped", status: "skipped" },
+      { id: "T3", title: "Blocked", status: "blocked" },
+    ],
+  };
+  assert.deepEqual(missionProgress(revised), { verified: 1, criteria: 1, settled: 2, tasks: 3 });
+  assert.deepEqual(missionProgress({ ...work, mission: undefined }), { verified: 0, criteria: 0, settled: 0, tasks: 0 });
 });

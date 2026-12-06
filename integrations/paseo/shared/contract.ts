@@ -29,6 +29,8 @@ export const missionRunSchema = z.object({
   activeTurnId: z.string().optional(),
   pendingPermissionIds: z.array(z.string()).optional(),
   permissionDenied: z.boolean().optional(),
+  dispatchAccepted: z.boolean().optional(),
+  queueAdvance: z.boolean().optional(),
   reason: z.string().optional(),
 });
 export type MissionRun = z.infer<typeof missionRunSchema>;
@@ -57,6 +59,7 @@ export const missionControlRpc = defineRpc({
     revision: z.number().int().positive().optional(),
     runId: z.string().optional(),
     reassessment: z.string().trim().min(1).optional(),
+    fingerprint: z.string().optional(),
   }),
   output: missionRunSchema,
 });
@@ -67,7 +70,7 @@ export const workBindRpc = defineRpc({
 });
 export const missionHandoffRpc = defineRpc({
   name: "mission.handoff",
-  input: z.object({ agentId: z.string(), workId: z.string(), revision: z.number().int().positive(), reassessment: z.string().trim().min(1).optional() }),
+  input: z.object({ agentId: z.string(), workId: z.string(), revision: z.number().int().positive(), reassessment: z.string().trim().min(1).optional(), fingerprint: z.string().optional() }),
   output: z.string(),
 });
 export const workLifecycleRpc = defineRpc({
@@ -90,6 +93,7 @@ export const missionConfirmRpc = defineRpc({
     agentId: z.string(),
     workId: z.string(),
     revision: z.number().int().positive(),
+    fingerprint: z.string().optional(),
   }),
   output: z.number().int().positive(),
 });
@@ -301,6 +305,7 @@ export const workSchema = z.object({
   status: z.string(),
   revision: z.number(),
   created_at: z.string().optional(),
+  worktree: z.string().optional(),
   mission: z
     .object({
       confirmed: z
@@ -330,6 +335,46 @@ export const workSchema = z.object({
       }),
     )
     .optional(),
+});
+export const queueEntrySchema = z.object({
+  id: z.string(),
+  workId: z.string(),
+  title: z.string(),
+  cwd: z.string(),
+  agentId: z.string(),
+  fingerprint: z.string(),
+  freshSession: z.boolean().optional(),
+  status: z.enum(["queued", "needs-review", "dispatching"]),
+  reason: z.string().optional(),
+});
+export const missionQueueSchema = z.object({
+  entries: z.array(queueEntrySchema),
+  runtimeId: z.string().optional(),
+  paused: z.string().optional(),
+  waiting: z.string().optional(),
+  watchedRunIds: z.array(z.string()).optional(),
+  observedRunIds: z.array(z.string()).optional(),
+});
+export const missionReviewRpc = defineRpc({
+  name: "mission.review",
+  input: z.object({ agentId: z.string(), workId: z.string() }),
+  output: z.object({
+    work: workSchema, plan: z.string().optional(), fingerprint: z.string(), blocker: z.string().optional(),
+    team: teamSchema, cwd: z.string(),
+  }),
+});
+export const missionQueueRpc = defineRpc({
+  name: "mission.queue",
+  input: z.object({
+    agentId: z.string(),
+    action: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("read") }),
+      z.object({ kind: z.literal("add"), workId: z.string(), fingerprint: z.string(), freshSession: z.boolean().optional() }),
+      z.object({ kind: z.enum(["remove", "up", "down"]), entryId: z.string() }),
+      z.object({ kind: z.enum(["pause", "resume"]) }),
+    ]),
+  }),
+  output: missionQueueSchema,
 });
 export const teamRpc = defineRpc({
   name: "team.read",

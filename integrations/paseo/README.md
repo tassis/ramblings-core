@@ -347,6 +347,27 @@ An idle stranded run can also be recovered explicitly.
 An already delivered native message cannot be withdrawn; cancellation must
 interrupt the active turn and verify the resulting native state.
 
+### Project Queue
+
+Open **Review Mission / Plan** to review the objective, document, checkout and
+team. Confirming a proposal does not authorize execution. **Add to Queue**
+authorizes the displayed confirmed Mission and Plan with the selected team.
+The project queue is persisted outside the repository, with FIFO ordering,
+reordering, removal, pause and explicit resume.
+
+Before dispatch, the server rechecks the authorization and native execution
+state. Changed objectives, plans or team configuration require a fresh review.
+Completed, blocked and user-verification boundaries allow the next authorized
+Mission only after native work stops. Permission requests wait; denial, manual
+pause/cancel and uncertain failures pause the queue. Dirty target checkouts
+also pause dispatch without modifying Git state.
+
+After a plugin or daemon restart, queued entries remain saved but require
+explicit **Resume Queue**. An uncertain dispatch is reconciled against native
+run identity and delivery acknowledgement; an unverified entry needs review
+before it can be dispatched again. Completed compatible sessions may be reused
+with a new run identity; unfinished Missions retain their original sessions.
+
 ## Configured collaborators
 
 An activated Orchestrator can use `ramblings_create_collaborator` to create a

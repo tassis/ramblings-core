@@ -117,6 +117,13 @@ export function projectIdentity(cwd: string) {
 function projectTeamDirectory() {
   return join(dirname(configPath()), "projects");
 }
+export function missionQueueDirectory() {
+  const paths = z.object({ state: z.string() }).parse(core(["paths"]));
+  return join(paths.state, "integrations", "paseo", "mission-queues");
+}
+export function writeMissionQueueFile(file: string, value: unknown) {
+  writeTeamFile(file, value);
+}
 export function missionPreference(cwd: string, enabled?: boolean): boolean {
   const file = join(dirname(configPath()), "execution", projectIdentity(cwd).id + ".json");
   if (enabled !== undefined) {
