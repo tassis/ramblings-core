@@ -29,6 +29,11 @@ export function missionStatus(work: MissionWork, run?: MissionRun) {
   if (work.status === "archived") return "Archived";
   if (run?.workId === work.id && run.status === "running") return "Running";
   if (work.mission?.proposal) return "Needs discussion";
+  if (run?.workId === work.id && run.status === "paused") {
+    if (run.pendingPermissionIds?.length) return "Waiting for permission";
+    if (run.permissionDenied) return "Permission denied";
+    if (run.reason?.startsWith("Agent turn failed:")) return "Runtime failure";
+  }
   if (waitingForManualChecks(work)) return "Waiting for user verification";
   if (Object.values(work.mission?.manual_checks ?? {}).some(check => check.status === "failed")) return "User verification failed";
   if (hasBlockedRemainingTasks(work)) return "Blocked";

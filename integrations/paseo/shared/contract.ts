@@ -23,6 +23,8 @@ export const missionRunSchema = z.object({
   runtimeId: z.string().optional(),
   cleanupPending: z.boolean().optional(),
   activeTurnId: z.string().optional(),
+  pendingPermissionIds: z.array(z.string()).optional(),
+  permissionDenied: z.boolean().optional(),
   reason: z.string().optional(),
 });
 export type MissionRun = z.infer<typeof missionRunSchema>;

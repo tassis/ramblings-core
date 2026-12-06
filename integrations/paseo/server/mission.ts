@@ -152,7 +152,7 @@ export function registerMissionExecution(server: PluginServerContext) {
     try {
       await save(handle, pending);
       await stopNativeTeam(agent, paseo);
-      const result = await save(handle, { ...pending, activeTurnId: undefined, cleanupPending: false });
+      const result = await save(handle, { ...pending, activeTurnId: undefined, pendingPermissionIds: undefined, cleanupPending: false });
       endTeamStop(key);
       return result;
     } catch (error) {
@@ -577,13 +577,16 @@ export function registerMissionExecution(server: PluginServerContext) {
 
   server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
     const eventRun = runOf(agent);
-    if (eventRun?.status !== "running") return;
+    if (eventRun?.status !== "running" && !eventRun?.pendingPermissionIds?.length) return;
     await serial(agent.id, async () => {
       const handle = paseo.agents.ref(agent.id);
       const current = (await handle.refresh())?.agent;
       const run = current && runOf(current);
       if (run?.id === eventRun.id && run.status === "running")
         await settle(handle, current!, run, "paused", "Agent session closed; reopen and resume explicitly", paseo);
+      else if (run?.id === eventRun.id && run.status === "paused" && run.pendingPermissionIds?.length && !current?.pendingPermissions.length)
+        await save(handle, { ...run, pendingPermissionIds: undefined,
+          reason: run.permissionDenied ? run.reason : "Agent session closed during permission review; reopen and resume explicitly" });
     });
   });
 
@@ -599,6 +602,44 @@ export function registerMissionExecution(server: PluginServerContext) {
           (!current?.activeTurn || current.activeTurn.turnId === turnId) &&
           (!run.activeTurnId || run.activeTurnId === turnId))
         await save(handle, { ...run, activeTurnId: turnId });
+    });
+  });
+
+  server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
+    const eventRun = runOf(agent);
+    if (agent.metadata[roleKey] !== "orchestrator" || !eventRun || !["running", "paused"].includes(eventRun.status)) return;
+    await serial(agent.id, async () => {
+      const handle = paseo.agents.ref(agent.id);
+      const current = (await handle.refresh())?.agent;
+      const run = current && runOf(current);
+      if (!current || run?.id !== eventRun.id || !["running", "paused"].includes(run.status) ||
+          !current.pendingPermissions.some(permission => permission.id === request.id)) return;
+      const next = { ...run, pendingPermissionIds: [...new Set([...(run.pendingPermissionIds ?? []), ...current.pendingPermissions.map(permission => permission.id)])] };
+      const reason = run.permissionDenied ? run.reason ?? "Provider permission denied; review before resuming." :
+        `Provider permission request: ${request.name}. Resolve it in the native agent session, then review and resume.`;
+      if (run.status === "running") await settle(handle, current, next, "paused", reason, paseo);
+      else await save(handle, { ...next, reason });
+    });
+  });
+
+  server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, { paseo }) => {
+    const eventRun = runOf(agent);
+    if (agent.metadata[roleKey] !== "orchestrator" || !eventRun) return;
+    await serial(agent.id, async () => {
+      const handle = paseo.agents.ref(agent.id);
+      const current = (await handle.refresh())?.agent;
+      const run = current && runOf(current);
+      if (!current || run?.id !== eventRun.id || !["running", "paused"].includes(run.status)) return;
+      if (!run.pendingPermissionIds?.includes(requestId) && resolution.behavior !== "deny") return;
+      const pendingPermissionIds = [...new Set([...(run.pendingPermissionIds ?? []), ...current.pendingPermissions.map(permission => permission.id)])].filter(id => id !== requestId);
+      const permissionDenied = run.permissionDenied || resolution.behavior === "deny";
+      const reason = permissionDenied
+        ? "Provider permission denied; review the decision and unresolved prerequisites before resuming."
+        : pendingPermissionIds.length ? "Provider permission request: resolve the remaining requests in the native agent session."
+        : "Provider permission resolved; review the current turn and resume explicitly.";
+      const next = { ...run, pendingPermissionIds, permissionDenied };
+      if (run.status === "running") await settle(handle, current, next, "paused", reason, paseo);
+      else await save(handle, { ...next, reason });
     });
   });
 
@@ -623,7 +664,11 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (run.status === "cancelled") return;
       if (run.status === "paused") {
         if (current.metadata?.[workKey] !== run.workId) return;
-        await settle(handle, current, next, run.status, run.reason ?? "Execution stopped", paseo);
+        const pendingPermissionIds = run.pendingPermissionIds?.filter(id => current.pendingPermissions.some(permission => permission.id === id));
+        const reason = run.pendingPermissionIds?.length && !pendingPermissionIds?.length && !run.permissionDenied
+          ? "Permission review ended with the native turn; review and resume explicitly."
+          : run.reason ?? "Execution stopped";
+        await settle(handle, current, { ...next, pendingPermissionIds }, run.status, reason, paseo);
         return;
       }
       const pause = (reason: string) => settle(handle, current, next, "paused", reason, paseo);

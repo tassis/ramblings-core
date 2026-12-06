@@ -29,6 +29,9 @@ test("Mission readiness distinguishes proposals, terminal items and matching exe
   assert.equal(missionStatus(work, { ...run, workId: "other" }), "Ready");
   assert.equal(missionStatus(work, run), "Running");
   assert.equal(missionStatus(work, { ...run, status: "paused" }), "Paused");
+  assert.equal(missionStatus(work, { ...run, status: "paused", pendingPermissionIds: ["request"] }), "Waiting for permission");
+  assert.equal(missionStatus(work, { ...run, status: "paused", permissionDenied: true }), "Permission denied");
+  assert.equal(missionStatus(work, { ...run, status: "paused", reason: "Agent turn failed: fixture" }), "Runtime failure");
   assert.equal(missionStatus(work, { ...run, status: "cancelled" }), "Cancelled");
   assert.equal(missionStatus(work, { ...run, status: "cancelled", cleanupPending: true }), "Cancellation pending");
   for (const status of ["completed", "archived"]) {

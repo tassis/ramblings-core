@@ -108,6 +108,7 @@ test("Mission continuation requests another turn only for the active run", async
       return { agent };
     },
     backgroundWork: { list: async () => [], stop: async () => {} },
+    respondToPermission: async () => { Object.assign(agent, { pendingPermissions: [] }); },
     setMetadata: async (patch: Record<string, unknown>) => {
       if (metadataFailure) throw new Error("Native metadata unavailable");
       Object.assign(metadata, patch);
@@ -213,6 +214,54 @@ test("Mission continuation requests another turn only for the active run", async
     await control({ agentId: agent.id, action: "start", workId: item.id }, context);
     await finish({ ...turn, turnId: "turn-5", outcome: { kind: "failed", error: { message: "fixture failure" } } });
     assert.match((metadata[missionRunKey] as MissionRun).reason!, /fixture failure/);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    const permissionTurn = { ...turn, turnId: "native-permission-turn" };
+    await beforeTurn(permissionTurn, context);
+    Object.assign(agent, { pendingPermissions: [{ id: "native-denial", name: "shell" }] });
+    await hooks.get("agent.permission.before")!({ agent, request: { id: "native-denial", name: "shell" } }, context);
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
+    assert.deepEqual((metadata[missionRunKey] as MissionRun).pendingPermissionIds, ["native-denial"]);
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /Provider permission request/);
+    await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id }, context), /idle/);
+    Object.assign(agent, { pendingPermissions: [{ id: "native-denial", name: "shell" }, { id: "native-allow", name: "read" }] });
+    await hooks.get("agent.permission.before")!({ agent, request: { id: "native-allow", name: "read" } }, context);
+    assert.deepEqual((metadata[missionRunKey] as MissionRun).pendingPermissionIds, ["native-denial", "native-allow"]);
+    Object.assign(agent, { pendingPermissions: [{ id: "native-allow", name: "read" }] });
+    await hooks.get("agent.permission.after")!({ agent, requestId: "native-denial", resolution: { behavior: "deny" } }, context);
+    assert.deepEqual((metadata[missionRunKey] as MissionRun).pendingPermissionIds, ["native-allow"]);
+    Object.assign(agent, { pendingPermissions: [] });
+    await hooks.get("agent.permission.after")!({ agent, requestId: "native-allow", resolution: { behavior: "allow" } }, context);
+    assert.deepEqual((metadata[missionRunKey] as MissionRun).pendingPermissionIds, []);
+    const beforeDenial = messages.length;
+    await after(permissionTurn, context);
+    assert.equal(messages.length, beforeDenial);
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /Provider permission denied/);
+    const deniedRun = metadata[missionRunKey] as MissionRun;
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    await hooks.get("agent.permission.after")!({ agent: { ...agent, metadata: { ...metadata, [missionRunKey]: deniedRun } }, requestId: "native-denial", resolution: { behavior: "deny" } }, context);
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "running");
+    Object.assign(agent, { pendingPermissions: [{ id: "cancelled-permission", name: "shell" }] });
+    await hooks.get("agent.permission.before")!({ agent, request: { id: "cancelled-permission", name: "shell" } }, context);
+    const cancelledPermission = await control({ agentId: agent.id, action: "cancel" }, context);
+    assert.equal(cancelledPermission.status, "cancelled");
+    assert.equal(cancelledPermission.cleanupPending, false);
+    assert.equal(cancelledPermission.pendingPermissionIds, undefined);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    Object.assign(agent, { pendingPermissions: [{ id: "close-permission", name: "shell" }] });
+    await hooks.get("agent.permission.before")!({ agent, request: { id: "close-permission", name: "shell" } }, context);
+    Object.assign(agent, { pendingPermissions: [] });
+    await hooks.get("agent.close.after")!({ agent }, context);
+    assert.equal((metadata[missionRunKey] as MissionRun).pendingPermissionIds, undefined);
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /session closed during permission review/);
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    const interruptedPermissionTurn = { ...turn, turnId: "interrupted-permission-turn" };
+    await beforeTurn(interruptedPermissionTurn, context);
+    Object.assign(agent, { pendingPermissions: [{ id: "interrupted-permission", name: "shell" }] });
+    await hooks.get("agent.permission.before")!({ agent, request: { id: "interrupted-permission", name: "shell" } }, context);
+    Object.assign(agent, { pendingPermissions: [] });
+    await after(interruptedPermissionTurn, context);
+    assert.deepEqual((metadata[missionRunKey] as MissionRun).pendingPermissionIds, []);
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /review ended with the native turn/);
     await control({ agentId: agent.id, action: "start", workId: item.id }, context);
     const active = metadata[missionRunKey] as MissionRun;
     const beforeDuplicate = messages.length;

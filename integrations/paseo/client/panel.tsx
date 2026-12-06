@@ -364,6 +364,7 @@ export function TeamPanel(
     unconfiguredRoles.length ? `Choose a harness and model for: ${unconfiguredRoles.join(", ")}.` : "";
   const executionStatus = executionId !== agentId ? linkedStatus : agentStatus;
   const executionAttention = executionId !== agentId ? linkedAttention : agentAttention;
+  const permissionPending = (!!missionRun?.pendingPermissionIds?.length && executionStatus === "running") || executionAttention === "permission";
   const item = works.data?.find((w) => w.id === selected);
   const executingWork = (id: string) => missionRun?.workId === id &&
     (missionRun.status === "running" || !!missionRun.cleanupPending || executionStatus === "running");
@@ -382,7 +383,7 @@ export function TeamPanel(
   const [reassessment, setReassessment] = useState<string | null>(null);
   const executionBlocker = item && (missionStartBlocker(item, reassessment !== null) ??
     (missionRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
-      executionAttention === "permission" && (executionId === agentId ? boundWork : linkedWork) === item.id ? "Resolve the native provider permission request first." :
+      permissionPending && (executionId === agentId ? boundWork : linkedWork) === item.id ? "Resolve the native provider permission request first." :
       agentStatus !== "idle" ? "Wait until the current agent is idle." :
       agentRole === "conductor" && linkedWork === item.id && executionStatus !== "idle" ? "Wait until the Orchestrator is idle." :
       agentRole === "conductor" && linkedWork !== item.id && missionRun?.status === "paused" && !previousClosed ? "Finish or cancel the previous Mission first." : undefined));
@@ -706,7 +707,7 @@ export function TeamPanel(
             <View key={item.id} style={{ padding: 8, gap: 6 }}>
               <Text style={{ ...text, fontSize: 18, fontWeight: "600" }}>{item.title}</Text>
               <Text style={muted}>{missionStatus(item, missionRun)}</Text>
-              {missionRun?.workId === item.id && executionAttention === "permission" ? <Text style={{ color: theme.colors.statusWarning }}>Provider permission request: resolve it in the native agent session before resuming. Ramblings does not approve permissions.</Text> : null}
+              {missionRun?.workId === item.id && permissionPending ? <Text style={{ color: theme.colors.statusWarning }}>Provider permission request: resolve it in the native agent session before resuming. Ramblings does not approve permissions.</Text> : null}
               {missionRun?.workId === item.id && executionStatus === "error" ? <Text style={{ color: theme.colors.statusDanger }}>Runtime failure: inspect the native session and reopen it before resuming.</Text> : null}
               {agentId && boundWork !== item.id
                 ? button(

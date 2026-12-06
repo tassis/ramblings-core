@@ -15,7 +15,7 @@ export function MissionList({ works, run, boundWork, theme, onSelect }: {
   const entries = orderedMissions(works, run);
   const next = entries.find(entry => entry.status === "Ready");
   const visible = entries.filter(({ status }) => filter === "All" ||
-    (filter === "Active" && ["Running", "Ready", "Paused", "Blocked", "Cancellation pending", "Waiting for user verification", "User verification failed"].includes(status)) ||
+    (filter === "Active" && ["Running", "Ready", "Paused", "Blocked", "Cancellation pending", "Waiting for permission", "Permission denied", "Runtime failure", "Waiting for user verification", "User verification failed"].includes(status)) ||
     (filter === "Draft" && ["Draft", "Needs discussion"].includes(status)) ||
     (filter === "Closed" && ["Completed", "Archived", "Cancelled"].includes(status)));
   const muted = { color: theme.colors.foregroundMuted };
@@ -34,7 +34,7 @@ export function MissionList({ works, run, boundWork, theme, onSelect }: {
       const total = work.checklist?.length ?? 0;
       const settled = work.checklist?.filter(task => ["completed", "skipped"].includes(task.status)).length ?? 0;
       const color = ["Running", "Completed"].includes(status) ? theme.colors.statusSuccess :
-        ["Blocked", "Paused", "Needs discussion", "Cancellation pending", "Waiting for user verification", "User verification failed"].includes(status) ? theme.colors.statusWarning : theme.colors.accent;
+        ["Blocked", "Paused", "Needs discussion", "Cancellation pending", "Waiting for permission", "Permission denied", "Runtime failure", "Waiting for user verification", "User verification failed"].includes(status) ? theme.colors.statusWarning : theme.colors.accent;
       return <Pressable key={work.id} accessibilityRole="button" onPress={() => onSelect(work.id)}
         style={{ padding: 12, gap: 6, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface1 }}>
         <Text style={{ color }}>● {status}</Text>
