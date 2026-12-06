@@ -3,7 +3,7 @@ import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-nati
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useAgent, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { missionReviewRpc, missionQueueRpc, missionConfirmRpc, missionControlRpc, missionHandoffRpc, missionExecutionsRpc, missionPreferenceRpc, workBindRpc, missionRunSchema, missionRunKey, roleKey, workKey } from "../shared/contract";
+import { missionReviewRpc, missionQueueRpc, missionConfirmRpc, missionControlRpc, missionHandoffRpc, missionExecutionsRpc, missionPreferenceRpc, workBindRpc, missionRunSchema, missionRunKey, roleKey, workKey, teamAvailabilityRpc } from "../shared/contract";
 import type { MissionWork } from "../shared/mission-state";
 import { MissionSection, ReviewSection } from "./missions-panel";
 
@@ -45,6 +45,7 @@ export function MissionReviewDetails({ work, review, theme }: { work: MissionWor
       <Text selectable style={text}>{review.work.worktree ?? review.cwd}</Text>
       {review.team.filter(node => node.role !== "conductor").map(node => <View key={node.role} style={{ gap: 4 }}>
         <Text style={text}>{node.role} · {node.provider || "Not configured"} / {node.model || "Not configured"} · {node.modeId || "Default mode"} · {node.permissionPolicy || "Native policy"}</Text>
+        {review.availability?.find(role => role.role === node.role && role.status !== "ready") ? <Text style={{ color: theme.colors.statusWarning }}>{review.availability.find(role => role.role === node.role)?.detail}</Text> : null}
         {node.skills?.length ? <Text style={muted}>Skills: {node.skills.join(", ")}</Text> : null}
         {node.prompt ? <Text selectable style={muted}>{node.prompt}</Text> : null}
       </View>)}
@@ -63,6 +64,7 @@ export function MissionReviewScreen({ theme, host, params, navigation, layout }:
   const rpcHandoff = useRpc(missionHandoffRpc);
   const rpcExecutions = useRpc(missionExecutionsRpc);
   const rpcPreference = useRpc(missionPreferenceRpc);
+  const rpcAvailability = useRpc(teamAvailabilityRpc);
   const cache = useQueryClient();
   const [reviewed, setReviewed] = useState<Review | null>(null);
   const [error, setError] = useState("");
@@ -81,6 +83,12 @@ export function MissionReviewScreen({ theme, host, params, navigation, layout }:
     queryFn: () => rpcExecutions({ cwd: reviewed!.cwd }),
     enabled: !!reviewed, refetchInterval: 1500,
   });
+  const availability = useQuery({
+    queryKey: ["ramblings-review-availability", host.id, reviewed?.work.worktree ?? reviewed?.cwd, reviewed?.team],
+    queryFn: () => rpcAvailability({ cwd: reviewed!.work.worktree ?? reviewed!.cwd, nodes: reviewed!.team }),
+    enabled: !!reviewed, refetchInterval: 10000,
+  });
+  const availabilityBlocked = !availability.data || !!availability.error || availability.isFetching || availability.data.some(role => role.status !== "ready");
   const preference = useQuery({
     queryKey: ["ramblings-mission-preference", host.id, reviewed?.cwd],
     queryFn: () => rpcPreference({ cwd: reviewed!.cwd }),
@@ -132,7 +140,8 @@ export function MissionReviewScreen({ theme, host, params, navigation, layout }:
       <Text style={{ ...text, fontSize: 24, fontWeight: "600" }}>{reviewed.work.title}</Text>
       <Text style={muted}>Revision {reviewed.work.revision} · {proposal ? "Proposed changes" : "Confirmed"}</Text>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 16, paddingBottom: 24 }}>
-        <MissionReviewDetails work={reviewed.work} review={reviewed} theme={theme} />
+        <MissionReviewDetails work={reviewed.work} review={{ ...reviewed, availability: availability.data }} theme={theme} />
+        {availabilityBlocked ? <Text style={{ color: theme.colors.statusWarning }}>{availability.data ? "Resolve unavailable harnesses or models first." : "Checking daemon harness and model catalog…"}</Text> : null}
         <Text style={muted}>Execution · {preference.data ? "Automatic continuation enabled" : "One turn at a time"}</Text>
         {proposal ? <Text style={muted}>Confirming replaces the current objective and clears previous acceptance evidence. Execution requires separate authorization.</Text> :
           <Text style={muted}>Add to Queue reuses a compatible team. Queue with New Team explicitly authorizes a new team when this Mission reaches the queue head.</Text>}
@@ -143,9 +152,9 @@ export function MissionReviewScreen({ theme, host, params, navigation, layout }:
       <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
         {button("Cancel", close, action.isPending)}
         {proposal ? button("Confirm", () => action.mutate("confirm"), unavailable || !idle || sameRunning) : <>
-          {button("Start now", () => action.mutate("start"), unavailable || !idle || !!busy || !!reviewed.blocker || matching.length > 1)}
-          {button("Add to Queue", () => action.mutate("queue"), unavailable || !!reviewed.blocker || sameRunning)}
-          {button("Queue with New Team", () => action.mutate("queue-new"), unavailable || !!reviewed.blocker || sameRunning)}
+          {button("Start now", () => action.mutate("start"), unavailable || availabilityBlocked || !idle || !!busy || !!reviewed.blocker || matching.length > 1)}
+          {button("Add to Queue", () => action.mutate("queue"), unavailable || availabilityBlocked || !!reviewed.blocker || sameRunning)}
+          {button("Queue with New Team", () => action.mutate("queue-new"), unavailable || availabilityBlocked || !!reviewed.blocker || sameRunning)}
         </>}
       </View>
     </> : <>

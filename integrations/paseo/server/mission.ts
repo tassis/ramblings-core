@@ -8,23 +8,28 @@ import { missionPreferenceRpc } from "../shared/contract";
 import { draftEditRpc } from "../shared/contract";
 import { draftWork } from "./drafting";
 import { checkPrimaryPolicy, checkWorkerPolicy } from "./permissions";
+import { assertTeamAvailable, teamAvailability } from "./team-availability";
 import { hasBlockedRemainingTasks, missionStartBlocker, waitingForManualChecks } from "../shared/mission-state";
 import { assertStoppedTeam, beginTeamStop, endTeamStop, projectExecutions, projectExecutionSerial, stopNativeTeam, teamKey, teamSerial, teamStopping } from "./team-stop";
-import { deploymentNodes, ensureTeamReady, inspectTeam, recoverRole, resolveHealthRoot, reviewedDeploymentNodes, verifyReviewedTeamReady } from "./team-health";
+import { deploymentNodes, executionTeamSnapshot, ensureTeamReady, inspectTeam, recoverRole, resolveHealthRoot, reviewedDeploymentNodes, verifyReviewedTeamReady } from "./team-health";
 import { missionQueueRpc, missionReviewRpc } from "../shared/contract";
 import { authorizeEntry, queuedProjects, readMissionQueue, reviewMission, saveMissionQueue } from "./mission-queue";
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { executionTeamKey, stagedMissionKey } from "../shared/contract";
 const executionHistoryKey = "ramblings-paseo.execution-history";
+const stagedMissionSchema = z.object({ workId: z.string(), sourceId: z.string(), fresh: z.boolean() });
 
 function validateModel(agent: PaseoAgent) {
   const saved = agent.metadata?.[roleConfigKey];
   const selected = agent.metadata?.[projectTeamKey];
-  const team = selected ? readProjectTeam(agent.cwd) : undefined;
+  const snapshot = executionTeamSnapshot(agent.metadata);
+  if (selected && selected !== projectIdentity(agent.cwd).id)
+    throw new Error("Selected project team belongs to another project");
+  const team = selected && !snapshot ? readProjectTeam(agent.cwd) : undefined;
   if (team && (team.id !== selected || !team.overridden))
     throw new Error("Selected project team is unavailable");
-  const config = saved === undefined ? roleNode("orchestrator", team?.nodes) : nodeSchema.parse(saved);
+  const config = saved === undefined ? roleNode("orchestrator", snapshot ?? team?.nodes) : nodeSchema.parse(saved);
   if (config.role !== "orchestrator" || agent.provider !== config.provider || agent.model !== config.model)
     throw new Error("Agent provider/model differs from its configured role");
   if (config.modeId && agent.currentModeId !== config.modeId)
@@ -73,15 +78,29 @@ export function registerMissionExecution(server: PluginServerContext) {
       throw new Error("Select a Ramblings Conductor or Orchestrator");
     return agent;
   }
-  function queueTeam(agent: PaseoAgent) {
+  async function queueTeam(agent: PaseoAgent, workId: string, paseo: PaseoApi, freshSession?: boolean) {
+    const matching = runOf(agent)?.workId === workId ? [agent] :
+      (await projectExecutions(agent.cwd, paseo, true)).filter(candidate => {
+        const stage = stagedMissionSchema.safeParse(candidate.metadata?.[stagedMissionKey]).data;
+        return !candidate.archivedAt && !candidate.metadata?.[retiredExecutionKey] &&
+          (runOf(candidate)?.workId === workId || (!runOf(candidate) && stage?.workId === workId && stage.sourceId === agent.id));
+      });
+    if (matching.length > 1) throw new Error("Multiple execution sessions match this Mission; review its original session");
+    const previous = matching[0];
+    const stage = previous && !runOf(previous) ? stagedMissionSchema.parse(previous.metadata?.[stagedMissionKey]) : undefined;
+    if (stage && freshSession !== undefined && stage.fresh !== freshSession)
+      throw new Error("A staged Mission already exists with another execution mode; retry that mode or abandon the partial deployment");
+    const snapshot = previous && executionTeamSnapshot(previous.metadata);
+    if (snapshot) return snapshot;
     if (!agent.metadata?.[projectTeamKey]) return readTeam();
-    const team = readProjectTeam(agent.cwd);
+    const cwd = showWork(agent.cwd, workId).worktree ?? agent.cwd;
+    const team = readProjectTeam(cwd);
     if (!team.overridden || team.id !== agent.metadata[projectTeamKey])
       throw new Error("Selected project team is unavailable");
     return team.nodes;
   }
-  function assertReviewed(agent: PaseoAgent, workId: string, fingerprint?: string, revision?: number, reassessment = false) {
-    const review = fingerprint ? reviewMission(agent.cwd, workId, queueTeam(agent), agent.metadata?.[projectTeamKey]) : undefined;
+  async function assertReviewed(agent: PaseoAgent, workId: string, paseo: PaseoApi, fingerprint?: string, revision?: number, reassessment = false) {
+    const review = fingerprint ? reviewMission(agent.cwd, workId, await queueTeam(agent, workId, paseo), agent.metadata?.[projectTeamKey]) : undefined;
     if (review && review.fingerprint !== fingerprint)
       throw new Error("Mission, Plan or team changed; review again");
     if (revision !== undefined) {
@@ -92,7 +111,8 @@ export function registerMissionExecution(server: PluginServerContext) {
   }
   server.handle(missionReviewRpc, async ({ agentId, workId }, { paseo }) => {
     const agent = await queueAgent(agentId, paseo);
-    return reviewMission(agent.cwd, workId, queueTeam(agent), agent.metadata?.[projectTeamKey]);
+    const review = reviewMission(agent.cwd, workId, await queueTeam(agent, workId, paseo), agent.metadata?.[projectTeamKey]);
+    return { ...review, availability: await teamAvailability(review.team, review.work.worktree ?? agent.cwd, paseo) };
   });
   server.handle(missionQueueRpc, async ({ agentId, action }, { paseo }) =>
     projectStart(agentId, paseo, async () => {
@@ -108,7 +128,9 @@ export function registerMissionExecution(server: PluginServerContext) {
           throw new Error("This Mission is already running");
         queue.observedRunIds ??= executions.map(candidate => runOf(candidate)!.id);
         queue.watchedRunIds = [...new Set([...(queue.watchedRunIds ?? []), ...running])];
-        const entry = authorizeEntry(agent.cwd, agentId, action.workId, action.fingerprint, queueTeam(agent), agent.metadata?.[projectTeamKey]);
+        const nodes = await queueTeam(agent, action.workId, paseo, !!action.freshSession);
+        const entry = authorizeEntry(agent.cwd, agentId, action.workId, action.fingerprint, nodes, agent.metadata?.[projectTeamKey]);
+        await assertTeamAvailable(nodes, showWork(agent.cwd, action.workId).worktree ?? agent.cwd, paseo);
         if (action.freshSession) entry.freshSession = true;
         const existing = queue.entries.findIndex(candidate => candidate.workId === entry.workId);
         if (existing >= 0) {
@@ -278,11 +300,12 @@ export function registerMissionExecution(server: PluginServerContext) {
             try {
               source = await queueAgent(candidate.agentId, paseo);
               if (source.cwd !== candidate.cwd || projectIdentity(candidate.cwd).id !== projectId) throw new Error("Execution directory or project changed");
-              review = reviewMission(candidate.cwd, candidate.workId, queueTeam(source), source.metadata?.[projectTeamKey]);
+              review = reviewMission(candidate.cwd, candidate.workId, await queueTeam(source, candidate.workId, paseo, !!candidate.freshSession), source.metadata?.[projectTeamKey]);
               if (review.blocker || review.fingerprint !== candidate.fingerprint)
                 throw new Error(review.blocker ?? "Mission, Plan or team changed");
               if (review.work.worktree && (!existsSync(review.work.worktree) || projectIdentity(review.work.worktree).id !== projectId))
                 throw new Error("Bound worktree unavailable or project identity changed");
+              await assertTeamAvailable(review.team, review.work.worktree ?? candidate.cwd, paseo);
             } catch (error) {
               candidate.status = "needs-review";
               candidate.reason = String(error);
@@ -373,7 +396,8 @@ export function registerMissionExecution(server: PluginServerContext) {
         const manifest = deploymentNodes(current);
         if (agent.metadata?.[pendingDeploymentKey] === root.id && !manifest)
           throw new Error("Partial deployment manifest is missing; abandon the attempt and deploy again");
-        const configured = current.metadata?.[projectTeamKey] ? readProjectTeam(current.cwd).nodes : readTeam();
+        const configured = manifest ?? (current.metadata?.[projectTeamKey] ? readProjectTeam(current.cwd).nodes : readTeam());
+        await assertTeamAvailable(manifest ?? configured, current.cwd, paseo);
         const node = roleNode(role, manifest ?? configured);
         if (role === "conductor") throw new Error("Select an implementation role");
         const before = await inspectTeam(current, paseo);
@@ -605,16 +629,16 @@ export function registerMissionExecution(server: PluginServerContext) {
           throw new Error("Resume the original Mission execution instead of creating another run");
       }
       await assertStoppedTeam(agent, paseo);
-      const selectedTeam = queueTeam(agent);
+      const selectedTeam = await queueTeam(agent, workId, paseo);
       await ensureTeamReady(agent, selectedTeam, paseo, agent.labels?.["paseo.parent-agent-id"]);
-      assertReviewed(agent, workId, fingerprint, work.revision, action === "reassess");
+      await assertReviewed(agent, workId, paseo, fingerprint, work.revision, action === "reassess");
       return dispatch(handle, { id: randomUUID(), runtimeId, workId, status: "running", revision: work.revision, confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0 }, action === "reassess" ? reassessment : undefined, { [executionTeamKey]: selectedTeam }, async () => {
         await verifyReviewedTeamReady(agent.id, selectedTeam, paseo, agent.labels?.["paseo.parent-agent-id"]);
         const latest = (await handle.refresh())?.agent;
         if (!latest || latest.metadata?.[workKey] !== workId ||
             (latest.metadata?.[projectTeamKey] ?? null) !== (agent.metadata?.[projectTeamKey] ?? null))
           throw new Error("Mission binding or reviewed Team changed");
-        assertReviewed(latest, workId, fingerprint, work.revision, action === "reassess");
+        await assertReviewed(latest, workId, paseo, fingerprint, work.revision, action === "reassess");
       });
     });
     return projectStart(agentId, paseo, control);
@@ -649,6 +673,7 @@ export function registerMissionExecution(server: PluginServerContext) {
       const team = selected?.overridden ? selected : undefined;
       const configured = team?.nodes ?? readTeam();
       if (JSON.stringify(configured) !== JSON.stringify(nodes)) throw new Error("Preset changed; refresh and save first");
+      await assertTeamAvailable(configured, agent.cwd, paseo);
       const lead = roleNode("orchestrator", configured);
       const collaborators = configured.filter(node => node.role !== "conductor" && node.role !== "orchestrator" && node.provider && node.model).map(node => roleNode(node.role, configured));
       for (const node of [lead, ...collaborators]) {
@@ -789,9 +814,9 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (linkedAgent && !safeLinked) throw new Error("Linked implementation identity differs; refresh Team Health");
       const candidates = [...executions, ...(safeLinked ? [safeLinked] : []), ...(role === "orchestrator" ? [agent] : [])];
       const staged = [...new Map(candidates.filter(candidate => {
-        const stage = z.object({ workId: z.string(), sourceId: z.string(), fresh: z.boolean() }).safeParse(candidate.metadata?.[stagedMissionKey]).data;
+        const stage = stagedMissionSchema.safeParse(candidate.metadata?.[stagedMissionKey]).data;
         return !candidate.archivedAt && !candidate.metadata?.[retiredExecutionKey] && !runOf(candidate) &&
-          stage?.workId === workId && stage.sourceId === agentId && stage.fresh === !!freshSession;
+          stage?.workId === workId && stage.sourceId === agentId;
       }).map(candidate => [candidate.id, candidate])).values()];
       if (staged.length > 1) throw new Error("Multiple partial deployments match this Mission; resolve Team Health first");
       const matching = [...new Map(candidates.filter(candidate => !candidate.archivedAt &&
@@ -804,7 +829,8 @@ export function registerMissionExecution(server: PluginServerContext) {
         !safeLinked.metadata?.[retiredExecutionKey] && !runOf(safeLinked) ? safeLinked : undefined);
       if (!existing && !freshSession && typeof linked === "string" && !linkedAgent)
         throw new Error("Linked Team is unavailable; recover it or explicitly choose Queue with New Team");
-      const selectedTeam = queueTeam(agent);
+      const selectedTeam = await queueTeam(agent, workId, paseo, !!freshSession);
+      await assertTeamAvailable(selectedTeam, targetCwd, paseo);
       if (existing && realpathSync(existing.cwd) !== realpathSync(targetCwd)) {
         if (runOf(existing)) throw new Error("Original execution uses a different checkout; review from that checkout");
         existing = undefined;
@@ -845,11 +871,14 @@ export function registerMissionExecution(server: PluginServerContext) {
         }
         throw new Error("The Mission is already running; review its current execution");
       }
-      const projectTeam = agent.metadata?.[projectTeamKey];
-      const team = projectTeam ? readProjectTeam(agent.cwd) : undefined;
+      const resuming = existing && (runOf(existing)?.workId === workId || staged.some(candidate => candidate.id === existing?.id));
+      const projectTeam = resuming ? existing?.metadata?.[projectTeamKey] : agent.metadata?.[projectTeamKey];
+      const team = projectTeam ? resuming
+        ? { id: projectIdentity(targetCwd).id, nodes: selectedTeam, overridden: true }
+        : readProjectTeam(targetCwd) : undefined;
       if (team && (team.id !== projectTeam || !team.overridden))
         throw new Error("Selected project team is unavailable");
-      const node = existing && runOf(existing) ? validateModel(existing) : roleNode("orchestrator", team?.nodes);
+      const node = existing && (resuming || runOf(existing)) ? validateModel(existing) : roleNode("orchestrator", selectedTeam);
       await checkWorkerPolicy(node, targetCwd, paseo);
       if (dispatchId) {
         for (const configured of selectedTeam.filter(node => node.role !== "conductor" && node.provider && node.model))
@@ -874,7 +903,7 @@ export function registerMissionExecution(server: PluginServerContext) {
             (source.metadata?.[projectTeamKey] ?? null) !== (agent.metadata?.[projectTeamKey] ?? null) ||
             (!dispatchId && role === "conductor" && source.metadata?.[workKey] !== workId))
           throw new Error("Mission binding or reviewed Team scope changed");
-        assertReviewed(source, workId, fingerprint, revision, !!reassessment);
+        await assertReviewed(source, workId, paseo, fingerprint, revision, !!reassessment);
         checkDenials();
       };
       if (existing && !existing.archivedAt) {
@@ -897,7 +926,7 @@ export function registerMissionExecution(server: PluginServerContext) {
           const queue = await handle.queue.list();
           if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
           current = await ensureTeamReady(current, selectedTeam, paseo, conductor?.id);
-          assertReviewed(agent, workId, fingerprint, revision, !!reassessment);
+          await assertReviewed(agent, workId, paseo, fingerprint, revision, !!reassessment);
           checkDenials();
           const history = z.array(missionRunSchema).safeParse(current.metadata?.[executionHistoryKey]).data ?? [];
           await dispatch(handle, run, reassessment, { [workKey]: workId, [executionTeamKey]: selectedTeam, [stagedMissionKey]: null,
@@ -915,7 +944,7 @@ export function registerMissionExecution(server: PluginServerContext) {
         title: `Implementation — ${work.title}`,
         idempotencyKey: `ramblings-implementation:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}${dispatchId ? `:${dispatchId}` : ""}${attemptSuffix}`,
       });
-      assertReviewed(agent, workId, fingerprint, revision, !!reassessment);
+      await assertReviewed(agent, workId, paseo, fingerprint, revision, !!reassessment);
       checkDenials();
       const child = await executionWorkspace.agents.create({
         ...(conductor ? { parent: conductor } : {}), title: `Orchestrator — ${work.title}`,
@@ -930,7 +959,7 @@ export function registerMissionExecution(server: PluginServerContext) {
       const current = (await child.refresh())?.agent;
       if (!current || runOf(current)) throw new Error("Staged Orchestrator unavailable or already started");
       await ensureTeamReady(current, selectedTeam, paseo, conductor?.id);
-      assertReviewed(agent, workId, fingerprint, revision, !!reassessment);
+      await assertReviewed(agent, workId, paseo, fingerprint, revision, !!reassessment);
       checkDenials();
       await dispatch(child, run, reassessment, { [stagedMissionKey]: null },
         () => verifyStart(child.id));
@@ -1035,8 +1064,8 @@ export function registerMissionExecution(server: PluginServerContext) {
         throw new Error("Pause execution and wait until the agent is idle");
       const queue = await handle.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
-      const confirm = () => {
-        assertReviewed(agent, workId, fingerprint);
+      const confirm = async () => {
+        await assertReviewed(agent, workId, paseo, fingerprint);
         return workSchema.parse(core(["mission", "confirm", workId, "--revision", String(revision), "--project", agent.cwd], agent.cwd)).revision;
       };
       if (agent.metadata?.[roleKey] === "orchestrator") await assertStoppedTeam(agent, paseo);
@@ -1255,6 +1284,7 @@ export function registerMissionExecution(server: PluginServerContext) {
             queue.held || queue.items.length)
           throw new Error("Native execution changed; inspect and resume explicitly");
         validateModel(latest);
+        await assertTeamAvailable(executionTeamSnapshot(latest.metadata) ?? await queueTeam(latest, run.workId, paseo), latest.cwd, paseo);
         const work = showWork(latest.cwd, run.workId);
         if (work.status !== "active" || work.mission?.proposal ||
             (run.confirmedRevisions !== undefined && work.mission?.confirmed?.length !== run.confirmedRevisions) ||

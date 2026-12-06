@@ -25,9 +25,11 @@ import {
   type RoleNode,
 } from "../shared/contract";
 import { z } from "zod";
+import { assertCoreAvailable, binary } from "./core-status";
 
-export const binary = () => process.env.RAMBLINGS_BIN || "ramblings";
+export { binary } from "./core-status";
 export function core(args: string[], cwd?: string): unknown {
+  assertCoreAvailable();
   return JSON.parse(
     execFileSync(binary(), ["--json", ...args], {
       cwd,
@@ -112,7 +114,11 @@ const projectTeamSchema = z.object({
 export function projectIdentity(cwd: string) {
   return projectTeamSchema
     .pick({ id: true, name: true })
+    .extend({ root: z.string() })
     .parse(core(["project", "resolve", "--project", cwd], cwd));
+}
+function repositoryPresetDirectory(cwd: string) {
+  return join(projectIdentity(cwd).root, ".ramblings", "presets", "paseo");
 }
 function projectTeamDirectory() {
   return join(dirname(configPath()), "projects");
@@ -140,6 +146,12 @@ export function missionPreference(cwd: string, enabled?: boolean): boolean {
 export function readProjectTeam(cwd: string) {
   const project = projectIdentity(cwd);
   try {
+    const nodes = teamSchema.parse(JSON.parse(readFileSync(join(repositoryPresetDirectory(cwd), "team.json"), "utf8")));
+    return { id: project.id, nodes, overridden: true, source: "repository" as const };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  try {
     const saved = projectTeamSchema.parse(
       JSON.parse(
         readFileSync(
@@ -150,51 +162,35 @@ export function readProjectTeam(cwd: string) {
     );
     if (saved.id !== project.id)
       throw new Error("Project team identity mismatch");
-    return { id: project.id, nodes: saved.nodes, overridden: true };
+    return { id: project.id, nodes: saved.nodes, overridden: true, source: "legacy" as const };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return { id: project.id, nodes: readTeam(), overridden: false };
+    return { id: project.id, nodes: readTeam(), overridden: false, source: "inherited" as const };
   }
 }
 export function saveProjectTeam(cwd: string, nodes: RoleNode[]) {
-  const project = projectIdentity(cwd);
   const checked = validateTeam(nodes);
-  writeTeamFile(join(projectTeamDirectory(), project.id + ".json"), {
-    ...project,
-    nodes: checked,
-  });
+  writeTeamFile(join(repositoryPresetDirectory(cwd), "team.json"), checked);
   return checked;
 }
-export function listProjectTeams() {
-  try {
-    return readdirSync(projectTeamDirectory(), { withFileTypes: true })
-      .filter(
-        (entry) => entry.isFile() && /^[a-f0-9]{64}\.json$/.test(entry.name),
-      )
-      .map((entry) =>
-        projectTeamSchema.parse(
-          JSON.parse(
-            readFileSync(join(projectTeamDirectory(), entry.name), "utf8"),
-          ),
-        ),
-      )
-      .sort((a, b) => a.name.localeCompare(b.name));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
+export function listProjectTeams(cwd: string) {
+  const team = readProjectTeam(cwd);
+  return team.overridden ? [{ id: team.id, name: projectIdentity(cwd).name, nodes: team.nodes }] : [];
 }
 
 function presetDirectory(cwd?: string) {
   const root = join(dirname(configPath()), "teams");
-  return cwd ? join(root, "projects", projectIdentity(cwd).id) : root;
+  return cwd ? join(repositoryPresetDirectory(cwd), "teams") : root;
+}
+function legacyPresetDirectory(cwd: string) {
+  return join(presetDirectory(), "projects", projectIdentity(cwd).id);
 }
 function presetPath(name: string, cwd?: string) {
   return join(presetDirectory(cwd), presetNameSchema.parse(name) + ".json");
 }
-export function listPresets(cwd?: string): string[] {
+function listPresetDirectory(directory: string): string[] {
   try {
-    return readdirSync(presetDirectory(cwd), { withFileTypes: true })
+    return readdirSync(directory, { withFileTypes: true })
       .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
       .map((entry) => entry.name.slice(0, -5))
       .filter((name) => presetNameSchema.safeParse(name).success)
@@ -204,10 +200,41 @@ export function listPresets(cwd?: string): string[] {
     throw error;
   }
 }
+export function listPresets(cwd?: string): string[] {
+  return [...new Set([...listPresetDirectory(presetDirectory(cwd)), ...(cwd ? listPresetDirectory(legacyPresetDirectory(cwd)) : [])])].sort();
+}
 export function readPreset(name: string, cwd?: string) {
-  return portableTeamSchema.parse(
-    JSON.parse(readFileSync(presetPath(name, cwd), "utf8")),
-  );
+  try {
+    return portableTeamSchema.parse(JSON.parse(readFileSync(presetPath(name, cwd), "utf8")));
+  } catch (error) {
+    if (!cwd || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return portableTeamSchema.parse(JSON.parse(readFileSync(join(legacyPresetDirectory(cwd), presetNameSchema.parse(name) + ".json"), "utf8")));
+  }
+}
+export function legacyProjectPresets(cwd: string) {
+  const project = projectIdentity(cwd);
+  let team = false;
+  try {
+    const saved = projectTeamSchema.parse(JSON.parse(readFileSync(join(projectTeamDirectory(), project.id + ".json"), "utf8")));
+    if (saved.id !== project.id) throw new Error("Project team identity mismatch");
+    team = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return { team, names: listPresetDirectory(legacyPresetDirectory(cwd)), repositoryNames: listPresetDirectory(presetDirectory(cwd)) };
+}
+export function migrateProjectPreset(cwd: string, name?: string, destination?: string) {
+  const project = projectIdentity(cwd);
+  if (name !== undefined) {
+    const value = portableTeamSchema.parse(JSON.parse(readFileSync(join(legacyPresetDirectory(cwd), presetNameSchema.parse(name) + ".json"), "utf8")));
+    writeTeamFile(presetPath(destination ?? name, cwd), value, true);
+  } else {
+    const saved = projectTeamSchema.parse(JSON.parse(readFileSync(join(projectTeamDirectory(), project.id + ".json"), "utf8")));
+    if (saved.id !== project.id) throw new Error("Project team identity mismatch");
+    if (destination) writeTeamFile(presetPath(destination, cwd), { version: 1, nodes: saved.nodes }, true);
+    else writeTeamFile(join(repositoryPresetDirectory(cwd), "team.json"), saved.nodes, true);
+  }
+  return true;
 }
 export function savePreset(
   name: string,

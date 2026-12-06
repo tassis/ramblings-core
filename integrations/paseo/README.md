@@ -2,13 +2,29 @@
 
 Requires Paseo daemon and client 0.19.1 or later, with plugins enabled, and
 the standalone `ramblings` binary on the daemon's PATH (or `RAMBLINGS_BIN`).
-Use the normal local Paseo plugin installation mechanism for this directory.
+For a release installation, use the [verified installer](../../README.md#install-from-a-release)
+with the `paseo` integration selected on the daemon host. The Core and plugin
+must use the same release version. The installer preserves the existing
+Git plugin ID and settings; it never enables the plugin system.
+If Core is missing, incompatible or cannot execute, open Ramblings to see
+the daemon platform, required/detected version, checksum-verifying install
+command, and **Check again**. Run the command yourself on the daemon host.
+The client device's PATH has no effect on a remote daemon.
+
+For local development, use the normal local Paseo plugin installation
+mechanism for this directory. A matching `-dev` Core build is accepted.
 For Git installation, the manifest installs the locked Dagre runtime
 dependency using npm on the daemon host:
 
 ```sh
-paseo plugin install git:tassis/ramblings-core:integrations/paseo --ref rewrite/go-core
+paseo plugin install git:tassis/ramblings-core:integrations/paseo --ref v0.1.0
 ```
+
+The release command above is usable after the matching public tag and
+release assets are published. To update an existing direct Git installation,
+use `paseo plugin update <existing-id> --ref v0.1.0`, never remove/reinstall
+it to change the version. Use the local directory installation for source
+development before the release is published.
 
 ## Usage
 
@@ -47,10 +63,36 @@ paseo plugin install git:tassis/ramblings-core:integrations/paseo --ref rewrite/
   Deploy saves changed configuration to the selected Project or User scope
   and creates sessions without requiring a separate save step. **Save preset**
   can update the active configuration or create a reusable named snapshot without
-  overwriting an existing name. User copies live in `presets/paseo/teams/`;
-  project copies live in `presets/paseo/teams/projects/<project-id>/`.
-  Active user and project configurations retain their existing storage paths
-  (`presets/paseo/config.json` and `presets/paseo/projects/`).
+  overwriting an existing name. User copies live under the Ramblings user
+  configuration root in `presets/paseo/teams/`, and the active user
+  configuration remains `presets/paseo/config.json`.
+  Project files live at the selected checkout root:
+  `.ramblings/presets/paseo/team.json` (active team) and
+  `.ramblings/presets/paseo/teams/<name>.json` (named copies). A linked Git
+  worktree reads and writes its own checkout files; a Mission bound to a
+  worktree reviews that checkout's project team. Independent clones can
+  read the same committed files despite having distinct Core project IDs.
+  Repository files take precedence over legacy project-local user-config
+  files of the same name; absent project team files inherit the old project
+  configuration if present, otherwise the user default.
+  In **Load preset → Project**, explicitly copy legacy team or named presets
+  into the checkout. A destination that already exists is rejected; enter an
+  alternate name to copy a conflicting team or preset as a named preset.
+  The old `presets/paseo/projects/<project-id>.json` and
+  `presets/paseo/teams/projects/<project-id>/` files are retained.
+  Review the portable configuration before committing: store role, fixed
+  provider/model, mode, permission policy, skills and instructions only;
+  never put credentials or secrets in role instructions. Core Work Items,
+  Mission and Queue runtime records remain local state; native session
+  identity remains in Paseo metadata.
+  The editor and Mission review check each role against the selected daemon's
+  provider and model catalog. Missing, disabled, unsupported or unconfirmed
+  entries block deployment and execution until resolved. The server checks
+  again before deployment, Start/Resume and queue dispatch; it never substitutes
+  a model or omits an unavailable role. Existing permission checks still apply.
+  Remove unused roles from the team rather than leaving an unconfigured role
+  in it. An existing Mission resumes with its recorded execution team; editing
+  the current preset affects new Missions, not that saved execution snapshot.
   Saving the active configuration from an idle Conductor refreshes its native
   session instructions and available collaborators.
   A new Conductor automatically uses its actual project's saved team,

@@ -26,9 +26,16 @@ import {
   normalizeRoleAccessChanges,
   core,
   projectIdentity,
+  legacyProjectPresets,
+  migrateProjectPreset,
 } from "../server/core";
+import { teamAvailability, assertTeamAvailable } from "../server/team-availability";
+import { coreStatus } from "../server/core-status";
+import { releaseVersion } from "../shared/release";
 import {
   roleKey,
+  coreStatusRpc,
+  teamRpc,
   roleOptOutKey,
   roleConfigKey,
   workKey,
@@ -46,6 +53,8 @@ import {
   pendingDeploymentKey,
   deploymentAttemptKey,
   deploymentNodesKey,
+  executionTeamKey,
+  stagedMissionKey,
   abandonDeploymentRpc,
   deployedRolesKey,
   retiredExecutionKey,
@@ -71,6 +80,10 @@ const original = Object.fromEntries(
   envKeys.map((key) => [key, process.env[key]]),
 );
 let workId: string;
+const availableProviders = {
+  snapshot: async () => ({ entries: [{ provider: "opencode", enabled: true, status: "ready" }] }),
+  listModels: async () => ({ models: ["expected", "vendor/model"].map(id => ({ id, isSelectable: true })) }),
+};
 
 before(() => {
   mkdirSync(project);
@@ -90,6 +103,35 @@ before(() => {
       { encoding: "utf8" },
     ),
   ).id;
+});
+
+test("daemon Core status remains available while dependent operations fail closed", async () => {
+  const handlers = new Map<unknown, (input: any, context: any) => Promise<any>>();
+  const cleanup = contribute({
+    handle(contract: unknown, handler: (input: any, context: any) => Promise<any>) { handlers.set(contract, handler); },
+    addHook() {},
+  } as unknown as PluginServerContext);
+  const probe = join(root, "setup-probe");
+  try {
+    process.env.RAMBLINGS_BIN = probe;
+    const missing = await handlers.get(coreStatusRpc)!({}, {});
+    assert.equal(missing.status, "missing");
+    assert.equal(missing.platform, process.platform);
+    assert.equal(missing.required, releaseVersion);
+    assert.match(missing.command, /SHA256SUMS/);
+    await assert.rejects(handlers.get(teamRpc)!({}, {}), /Setup required/);
+    assert.throws(() => core(["paths"]), /Setup required/);
+    writeFileSync(probe, "#!/bin/sh\nprintf '9.9.9\\n'\n", { mode: 0o755 });
+    assert.equal(coreStatus().status, "incompatible");
+    writeFileSync(probe, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    assert.equal(coreStatus().status, "unavailable");
+    process.env.RAMBLINGS_BIN = binary;
+    assert.equal(coreStatus().status, "ready");
+    assert.ok(core(["paths"]));
+  } finally {
+    process.env.RAMBLINGS_BIN = binary;
+    await cleanup?.();
+  }
 });
 
 test("Queue authorization binds confirmed objective, plan and team independently of progress", () => {
@@ -121,6 +163,7 @@ test("Queue authorization binds confirmed objective, plan and team independently
 });
 
 test("Queue restart requires explicit resume and uncertain dispatch is never resent", async () => {
+  saveTeam([{ role: "orchestrator", provider: "opencode", model: "expected", skills: [] }]);
   const item = core(["work", "create", "Restart queue"], project) as { id: string };
   core(["mission", "propose", item.id, '{"objective":"Verify","acceptance":[{"id":"A1","text":"Verified"}]}', "--revision", "1"], project);
   core(["mission", "confirm", item.id, "--revision", "2"], project);
@@ -131,6 +174,7 @@ test("Queue restart requires explicit resume and uncertain dispatch is never res
   const worker = { id: "worker", cwd: project, title: "QA worker", status: "idle", pendingPermissions: [], metadata: { [roleKey]: "librarian" }, labels: { "paseo.parent-agent-id": previous.id } };
   let listed: any[] = [];
   const context = { paseo: {
+    providers: { ...availableProviders },
     agents: { ref: (id: string) => ({ refresh: async () => ({ agent: id === worker.id ? worker : id === previous.id ? previous : conductor }) }), list: async () => ({ entries: listed.map(agent => ({ agent })), pageInfo: {} }) },
   } };
   const handlers = new Map<unknown, (input: any, context: any) => Promise<any>>();
@@ -147,6 +191,12 @@ test("Queue restart requires explicit resume and uncertain dispatch is never res
     assert.equal(added.entries.length, 1);
     assert.equal(added.paused, undefined);
     const first = added.entries[0];
+    context.paseo.providers.listModels = async () => ({ models: [] });
+    await assert.rejects(rpc({ kind: "add", workId: item.id, fingerprint: reviewed.fingerprint }), /Model absent/);
+    await runtime.reconcileQueues(context.paseo as any);
+    assert.equal(readMissionQueue(id).entries[0].status, "needs-review");
+    assert.match(readMissionQueue(id).entries[0].reason!, /Model absent/);
+    context.paseo.providers.listModels = availableProviders.listModels;
     const brokenCheckout = join(root, "broken-checkout");
     mkdirSync(brokenCheckout);
     writeFileSync(join(brokenCheckout, ".git"), "gitdir: missing\n");
@@ -284,7 +334,7 @@ test("Mission continuation requests another turn only for the active run", async
     },
   };
   const otherAgents: { agent: any }[] = [];
-  const context = { paseo: { agents: {
+  const context = { paseo: { providers: { ...availableProviders }, agents: {
     ref: () => handle,
     list: async (options?: any) => ({
       entries: options?.filter?.labels?.["paseo.parent-agent-id"] ? [] : [{ agent }, ...otherAgents],
@@ -320,6 +370,10 @@ test("Mission continuation requests another turn only for the active run", async
     otherAgents.length = 0;
     await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id, revision: 2 }, context), /Review the current/);
     assert.equal(messages.length, 0);
+    context.paseo.providers.listModels = async () => ({ models: [] });
+    await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id }, context), /Model absent/);
+    assert.equal(messages.length, 0);
+    context.paseo.providers.listModels = availableProviders.listModels;
     await control({ agentId: agent.id, action: "start", workId: item.id }, context);
     await assert.rejects(bind({ agentId: agent.id, workId: null }, context), /Pause execution/);
     assert.equal(messages.length, 1);
@@ -343,7 +397,17 @@ test("Mission continuation requests another turn only for the active run", async
     assert.match((metadata[missionRunKey] as MissionRun).reason!, /Auto execution is off/);
     assert.equal(messages.length, 2);
     assert.equal(await preference({ cwd: project, enabled: true }, context), true);
+    context.paseo.providers.listModels = async () => ({ models: [] });
+    await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id }, context), /Model absent/);
+    assert.equal(messages.length, 2);
+    context.paseo.providers.listModels = availableProviders.listModels;
+    saveTeam([{ ...roleNode("orchestrator"), model: "unavailable/new-preset" }]);
+    const snapshot = metadata[executionTeamKey];
+    metadata[executionTeamKey] = "malformed";
+    await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id }, context), /Saved Team snapshot is invalid/);
+    metadata[executionTeamKey] = snapshot;
     const restarted = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    saveTeam([metadata[roleConfigKey] as any]);
     await after({ ...turn, turnId: "turn-2" }, context);
     assert.equal(messages.length, 3);
     assert.equal((metadata[missionRunKey] as MissionRun).id, restarted.id);
@@ -498,6 +562,14 @@ test("Mission continuation requests another turn only for the active run", async
     assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
     Object.assign(agent, { backgroundWork: { count: 0 } });
     timelineRead = () => ({ error: null, entries: [] });
+    await control({ agentId: agent.id, action: "start", workId: item.id }, context);
+    context.paseo.providers.listModels = async () => ({ models: [] });
+    const beforeMissingCatalog = messages.length;
+    await finish({ ...turn, turnId: "catalog-disappeared" });
+    assert.equal(messages.length, beforeMissingCatalog);
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
+    assert.match((metadata[missionRunKey] as MissionRun).reason!, /Model absent/);
+    context.paseo.providers.listModels = availableProviders.listModels;
     await control({ agentId: agent.id, action: "start", workId: item.id }, context);
     const queueRaceTurn = { ...turn, turnId: "queue-race-after-persist" };
     await beforeTurn(queueRaceTurn, context);
@@ -827,6 +899,127 @@ test("named presets are portable copies and never overwrite existing presets", (
   assert.deepEqual(readPreset("engineering"), team);
 });
 
+test("repository presets follow Git checkout files across worktrees and clones, with non-destructive legacy migration", async () => {
+  const repo = join(root, "portable-repo");
+  const worktree = join(root, "portable-worktree");
+  const clone = join(root, "portable-clone");
+  mkdirSync(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe" });
+  git(repo, "init");
+  git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "Initial");
+  const identity = projectIdentity(repo);
+  const nodes = [{ role: "orchestrator", provider: "opencode", model: "vendor/model", skills: [] }];
+  const portable = { version: 1 as const, nodes };
+  const config = join(root, "config", "ramblings", "presets", "paseo");
+  const legacyTeam = join(config, "projects", identity.id + ".json");
+  const legacyNamed = join(config, "teams", "projects", identity.id, "legacy.json");
+  mkdirSync(join(config, "projects"), { recursive: true });
+  mkdirSync(join(config, "teams", "projects", identity.id), { recursive: true });
+  writeFileSync(legacyTeam, JSON.stringify({ id: identity.id, name: identity.name, nodes }));
+  writeFileSync(legacyNamed, JSON.stringify(portable));
+  assert.deepEqual(legacyProjectPresets(repo), { team: true, names: ["legacy"], repositoryNames: [] });
+  assert.equal(readProjectTeam(repo).source, "legacy");
+  assert.deepEqual(readProjectTeam(repo).nodes, nodes);
+  assert.deepEqual(readPreset("legacy", repo), portable);
+  migrateProjectPreset(repo);
+  migrateProjectPreset(repo, "legacy");
+  assert.equal(readProjectTeam(repo).source, "repository");
+  assert.deepEqual(legacyProjectPresets(repo).repositoryNames, ["legacy"]);
+  assert.throws(() => migrateProjectPreset(repo), /EEXIST/);
+  assert.throws(() => migrateProjectPreset(repo, "legacy"), /EEXIST/);
+  migrateProjectPreset(repo, undefined, "old-team");
+  assert.deepEqual(readPreset("old-team", repo), portable);
+  assert.deepEqual(JSON.parse(readFileSync(legacyTeam, "utf8")).nodes, nodes);
+  assert.deepEqual(JSON.parse(readFileSync(legacyNamed, "utf8")), portable);
+  const local = join(repo, ".ramblings", "presets", "paseo");
+  assert.deepEqual(JSON.parse(readFileSync(join(local, "team.json"), "utf8")), nodes);
+  assert.deepEqual(JSON.parse(readFileSync(join(local, "teams", "legacy.json"), "utf8")), portable);
+  git(repo, "add", ".ramblings");
+  git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Portable presets");
+  git(repo, "worktree", "add", "-b", "other", worktree);
+  git(root, "clone", repo, clone);
+  assert.equal(projectIdentity(worktree).id, identity.id);
+  assert.notEqual(projectIdentity(clone).id, identity.id);
+  assert.deepEqual(readProjectTeam(clone).nodes, nodes);
+  assert.deepEqual(readPreset("legacy", clone), portable);
+  const subdir = join(worktree, "nested");
+  mkdirSync(subdir);
+  const changed = [{ ...nodes[0], model: "expected" }];
+  saveProjectTeam(subdir, changed);
+  assert.deepEqual(readProjectTeam(worktree).nodes, changed);
+  assert.deepEqual(readProjectTeam(repo).nodes, nodes);
+  assert.deepEqual(readProjectTeam(clone).nodes, nodes);
+  const item = core(["work", "create", "Bound checkout fixture"], repo) as { id: string };
+  core(["work", "bind", item.id, worktree, "--revision", "1"], repo);
+  core(["mission", "propose", item.id, '{"objective":"Verify","acceptance":[{"id":"A1","text":"Verified"}]}', "--revision", "2"], repo);
+  core(["mission", "confirm", item.id, "--revision", "3"], repo);
+  const conductor = { id: "bound-conductor", cwd: repo, status: "idle", metadata: { [roleKey]: "conductor", [projectTeamKey]: identity.id } };
+  const catalogDirectories: string[] = [];
+  const stagedAgents: any[] = [];
+  const context = { paseo: {
+    agents: { ref: () => ({ refresh: async () => ({ agent: conductor }) }), list: async () => ({ entries: stagedAgents.map(agent => ({ agent })), pageInfo: {} }) },
+    providers: { snapshot: availableProviders.snapshot, listModels: async (_provider: string, { cwd }: { cwd: string }) => {
+      catalogDirectories.push(cwd);
+      return { models: cwd === worktree ? [] : [{ id: "expected", isSelectable: true }] };
+    } },
+  } };
+  const handlers = new Map<unknown, (input: any, context: any) => Promise<any>>();
+  const execution = registerMissionExecution({
+    handle(contract: unknown, handler: (input: any, context: any) => Promise<any>) { handlers.set(contract, handler); },
+    addHook() {},
+  } as unknown as PluginServerContext);
+  try {
+    const review = await handlers.get(missionReviewRpc)!({ agentId: conductor.id, workId: item.id }, context);
+    assert.deepEqual(review.team, changed);
+    assert.equal(review.availability[0].status, "missing");
+    await assert.rejects(handlers.get(missionQueueRpc)!({ agentId: conductor.id, action: { kind: "add", workId: item.id, fingerprint: review.fingerprint } }, context), /Model absent/);
+    assert.ok(catalogDirectories.length > 0 && catalogDirectories.every(cwd => cwd === worktree));
+    stagedAgents.push({ id: "staged", cwd: worktree, status: "idle", metadata: {
+      [roleKey]: "orchestrator", [stagedMissionKey]: { workId: item.id, sourceId: conductor.id, fresh: true },
+      [executionTeamKey]: changed,
+    } });
+    saveProjectTeam(worktree, nodes);
+    const stagedReview = await handlers.get(missionReviewRpc)!({ agentId: conductor.id, workId: item.id }, context);
+    assert.deepEqual(stagedReview.team, changed);
+    await assert.rejects(handlers.get(missionQueueRpc)!({ agentId: conductor.id, action: { kind: "add", workId: item.id, fingerprint: stagedReview.fingerprint } }, context), /another execution mode/);
+    await assert.rejects(handlers.get(missionQueueRpc)!({ agentId: conductor.id, action: { kind: "add", workId: item.id, fingerprint: stagedReview.fingerprint, freshSession: true } }, context), /Model absent/);
+  } finally {
+    execution.cleanup();
+  }
+});
+
+test("provider/model availability fails closed, distinguishes reasons and rechecks fixed bindings", async () => {
+  const node = { role: "orchestrator", provider: "opencode", model: "vendor/model", skills: [] };
+  let entries: any[] = [];
+  let models: any[] | undefined;
+  let error: string | undefined;
+  const paseo = { providers: {
+    snapshot: async () => ({ entries }),
+    waitForReady: async () => ({ entries }),
+    listModels: async () => ({ models, error }),
+  } } as any;
+  const status = async () => (await teamAvailability([node], project, paseo))[0].status;
+  assert.equal(await status(), "missing");
+  entries = [{ provider: "opencode", enabled: false, status: "ready" }];
+  assert.equal(await status(), "disabled");
+  entries = [{ provider: "opencode", enabled: true, status: "loading" }];
+  assert.equal(await status(), "unknown");
+  entries[0].status = "ready";
+  assert.equal(await status(), "unknown");
+  models = [{ id: "another/model" }];
+  assert.equal(await status(), "missing");
+  await assert.rejects(assertTeamAvailable([node], project, paseo), /orchestrator.*vendor\/model/);
+  models = [{ id: node.model, isSelectable: false }];
+  assert.equal(await status(), "disabled");
+  models[0].isSelectable = true;
+  error = "catalog unavailable";
+  assert.equal(await status(), "unknown");
+  error = undefined;
+  assert.equal(await status(), "ready");
+  await assertTeamAvailable([node], project, paseo);
+  assert.equal(node.model, "vendor/model");
+});
+
 test("built-in role access is fixed on edited or new entries while legacy and custom entries are preserved", () => {
   const legacy = { role: "librarian", provider: "opencode", model: "vendor/model", skills: [], permissionPolicy: "native" as const };
   assert.deepEqual(normalizeRoleAccessChanges([legacy], [legacy]), [legacy]);
@@ -897,7 +1090,7 @@ test("project teams remain isolated and cannot activate in another project", asy
   assert.equal(saved.overridden, true);
   assert.deepEqual(readProjectTeam(other).nodes, user);
   assert.deepEqual(readTeam(), user);
-  assert.equal(listProjectTeams()[0].id, saved.id);
+  assert.equal(listProjectTeams(project)[0].id, saved.id);
   const hooks = new Map<string, (payload: any) => Promise<any>>();
   contribute({
     handle() {},
@@ -1041,6 +1234,7 @@ test("Conductor handoff requires the displayed confirmed revision and verifies a
     return handle;
   } } };
   const context = { paseo: {
+    providers: availableProviders,
     agents: { ref: (id: string) => handles.get(id) ?? parent, list: async (options?: any) => ({
       entries: [...native.values()].filter(agent => !options?.filter?.labels || agent.labels["paseo.parent-agent-id"] === options.filter.labels["paseo.parent-agent-id"]).map(agent => ({ agent })),
       pageInfo: {},
@@ -1106,7 +1300,7 @@ test("Lifecycle actions preserve blockers, verify user observations and archive 
     setMetadata: async (patch: Record<string, unknown>) => Object.assign(metadata, patch),
     send: async (message: string) => { messages.push(message); },
   }]));
-  const context = { paseo: { agents: {
+  const context = { paseo: { providers: availableProviders, agents: {
     ref: (id: string) => handles.get(id),
     list: async (opts?: any) => ({ entries: (opts?.filter?.labels ? opts.filter.labels["paseo.parent-agent-id"] === agent.id ? [worker] : [] : [agent, worker, other]).map(agent => ({ agent })), pageInfo: {} }),
   } } };
@@ -1236,6 +1430,7 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     return { entries: snapshots.filter(({ agent }) => !parentId || agent.labels?.["paseo.parent-agent-id"] === parentId), pageInfo: {} };
   };
   const context = { paseo: {
+    providers: { ...availableProviders },
     agents: { ref: (id: string) => handles.get(id), list: listAgents },
     workspaces: { create: async (input: any) => { if (!workspaceKeys.has(input.idempotencyKey)) workspaceCount++; workspaceKeys.add(input.idempotencyKey); return workspace; }, ref: () => workspace },
   } };
@@ -1257,11 +1452,21 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     assert.equal(workspaceCount, 0);
     assert.equal(calls.length, 0);
     saveProjectTeam(project, nodes);
+    context.paseo.providers.listModels = async () => ({ models: [] });
+    await assert.rejects(deploy({ agentId: "conductor", nodes, project: true }, context), /Model absent/);
+    await assert.rejects(handoff({ agentId: "conductor", workId: item.id, revision: 3 }, context), /Model absent/);
+    assert.equal(workspaceCount, 0);
+    assert.equal(calls.length, 0);
+    assert.equal(messages.length, 0);
+    context.paseo.providers.listModels = availableProviders.listModels;
     assert.equal(await deploy({ agentId: "conductor", nodes, project: true }, context), "child-1");
     assert.equal(await deploy({ agentId: "conductor", nodes, project: true }, context), "child-1");
     assert.equal(workspaceCount, 1);
     assert.equal(calls.length, 2);
     assert.equal((await health({ agentId: "conductor" }, context) as any).partial, false);
+    writeFileSync(join(project, ".ramblings/presets/paseo/team.json"), "invalid JSON");
+    assert.equal((await health({ agentId: "conductor" }, context) as any).partial, false);
+    saveProjectTeam(project, nodes);
     assert.equal(calls[0].parent, parent);
     assert.equal(calls[1].parent.id, "child-1");
     assert.equal(calls[1].config.modeId, "plan");

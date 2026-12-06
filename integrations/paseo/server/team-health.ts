@@ -1,16 +1,28 @@
 import { z } from "zod";
-import { deployedRolesKey, deploymentErrorsKey, deploymentNodesKey, deploymentRootKey, deploymentAttemptKey, stagedMissionKey, executionAgentKey, pendingDeploymentKey, projectTeamKey, retiredExecutionKey, roleConfigKey, roleKey, teamSchema, type RoleNode, type teamHealthSchema } from "../shared/contract";
+import { deployedRolesKey, deploymentErrorsKey, deploymentNodesKey, deploymentRootKey, deploymentAttemptKey, stagedMissionKey, executionAgentKey, executionTeamKey, pendingDeploymentKey, projectTeamKey, retiredExecutionKey, roleConfigKey, roleKey, teamSchema, type RoleNode, type teamHealthSchema } from "../shared/contract";
 import { projectIdentity, readProjectTeam, readTeam, roleNode } from "./core";
 import { checkWorkerPolicy, matchesNativeWorkerOptions } from "./permissions";
 import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import { assertStoppedTeam } from "./team-stop";
+import { assertTeamAvailable } from "./team-availability";
 
 type Health = z.infer<typeof teamHealthSchema>;
 type RoleHealth = Health["roles"][number];
 const stringMap = z.record(z.string(), z.string());
 
 export function deploymentNodes(root: PaseoAgent) {
-  return teamSchema.safeParse(root.metadata?.[deploymentNodesKey]).data;
+  return parseSavedTeam(root.metadata?.[deploymentNodesKey]);
+}
+
+function parseSavedTeam(value: unknown) {
+  if (value == null) return undefined;
+  const parsed = teamSchema.safeParse(value);
+  if (!parsed.success) throw new Error("Saved Team snapshot is invalid; resolve Team Health before execution");
+  return parsed.data;
+}
+
+export function executionTeamSnapshot(metadata: PaseoAgent["metadata"]) {
+  return parseSavedTeam(metadata?.[executionTeamKey] ?? metadata?.[deploymentNodesKey]);
 }
 
 export function reviewedDeploymentNodes(nodes: RoleNode[]) {
@@ -79,8 +91,8 @@ export async function roleHealth(root: PaseoAgent, node: RoleNode, id: string | 
 
 export async function inspectTeam(root: PaseoAgent, paseo: PaseoApi, rootParent?: string): Promise<Health> {
   const manifest = deploymentNodes(root);
-  const selected = root.metadata?.[projectTeamKey] ? readProjectTeam(root.cwd).nodes : readTeam();
-  const configured = manifest ?? selected.filter(node => node.role !== "conductor" && node.provider && node.model).map(node => roleNode(node.role, selected));
+  const selected = manifest ?? (root.metadata?.[projectTeamKey] ? readProjectTeam(root.cwd).nodes : readTeam());
+  const configured = manifest ?? reviewedDeploymentNodes(selected);
   const saved = stringMap.safeParse(root.metadata?.[deployedRolesKey]).data ?? {};
   const roles = await Promise.all(configured.map(node => roleHealth(root, node, node.role === "orchestrator" ? root.id : saved[node.role],
     !!manifest || node.role === "orchestrator" || !!saved[node.role], paseo, rootParent)));
@@ -90,6 +102,7 @@ export async function inspectTeam(root: PaseoAgent, paseo: PaseoApi, rootParent?
 export async function verifyReviewedTeamReady(rootId: string, nodes: RoleNode[], paseo: PaseoApi, rootParent?: string) {
   const root = (await paseo.agents.ref(rootId).refresh())?.agent;
   if (!root || root.archivedAt) throw new Error("Orchestrator unavailable before Mission dispatch");
+  await assertTeamAvailable(nodes, root.cwd, paseo);
   const requested = reviewedDeploymentNodes(nodes);
   const manifest = deploymentNodes(root);
   if (!manifest || manifest.length !== requested.length ||
@@ -101,6 +114,7 @@ export async function verifyReviewedTeamReady(rootId: string, nodes: RoleNode[],
 
 /** Reconcile the native sessions against the reviewed deployment manifest. */
 export async function ensureTeamReady(root: PaseoAgent, nodes: RoleNode[], paseo: PaseoApi, rootParent?: string) {
+  await assertTeamAvailable(nodes, root.cwd, paseo);
   const requested = reviewedDeploymentNodes(nodes);
   const lead = requested.find(node => node.role === "orchestrator");
   if (!lead) throw new Error("Configure an Orchestrator before deployment");

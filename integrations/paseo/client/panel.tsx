@@ -20,6 +20,7 @@ import {
 } from "@getpaseo/plugin/client";
 import {
   teamRpc,
+  teamAvailabilityRpc,
   saveTeamRpc,
   workRpc,
   previewRpc,
@@ -38,6 +39,8 @@ import {
   presetListRpc,
   presetReadRpc,
   presetSaveRpc,
+  legacyPresetsRpc,
+  migratePresetRpc,
   deployPresetRpc,
   teamHealthRpc,
   recoverRoleRpc,
@@ -200,6 +203,28 @@ export function TeamPanel(
   const [exchangeMode, setExchangeMode] = useState<"import" | "export" | null>(null);
   const [presetBusy, setPresetBusy] = useState(false);
   const [presetError, setPresetError] = useState("");
+  const rpcLegacyPresets = useRpc(legacyPresetsRpc);
+  const rpcMigratePreset = useRpc(migratePresetRpc);
+  const legacyPresets = useQuery({
+    queryKey: ["ramblings-legacy-presets", props.host.id, cwd],
+    queryFn: () => rpcLegacyPresets({ cwd: cwd! }),
+    enabled: showPresets && !!cwd,
+  });
+  const [migrationDestination, setMigrationDestination] = useState("");
+  async function migrateLegacy(name?: string) {
+    setPresetBusy(true);
+    setPresetError("");
+    try {
+      await rpcMigratePreset({ cwd: cwd!, name, destination: migrationDestination.trim() || undefined });
+      await Promise.all([projectTeam.refetch(), projectPresets.refetch(), legacyPresets.refetch()]);
+      setMigrationDestination("");
+      setPresetError("Copied into repository. Original local data retained.");
+    } catch (error) {
+      setPresetError(String(error));
+    } finally {
+      setPresetBusy(false);
+    }
+  }
   const [editorDraft, setEditorDraft] = useState<RoleNode[] | null>(null);
   const presets = useQuery({
     queryKey: ["ramblings-presets", props.host.id],
@@ -214,7 +239,18 @@ export function TeamPanel(
   const sourcePresets = presetSource === "project" ? projectPresets : presets;
   const nodes =
     draft ?? (projectMode ? projectTeam.data?.nodes : team.data?.nodes) ?? [];
+  const rpcAvailability = useRpc(teamAvailabilityRpc);
+  const availability = useQuery({
+    queryKey: ["ramblings-team-availability", props.host.id, cwd, nodes],
+    queryFn: () => rpcAvailability({ cwd: cwd!, nodes }),
+    enabled: !!cwd && nodes.length > 0,
+    refetchInterval: 10000,
+  });
+  const availabilityBlocker = !availability.data || availability.error || availability.isFetching
+    ? "Waiting for daemon harness and model catalog verification."
+    : availability.data.some(role => role.status !== "ready") ? "Resolve unavailable harnesses or models first." : "";
   const currentSource = projectMode && cwd && !projectTeam.data ? "Loading…" :
+    projectMode && projectTeam.data?.source === "legacy" ? "Project (legacy local · migrate to share)" :
     projectMode && projectTeam.data?.overridden ? "Project" :
     team.data?.source === "builtin" ? "Built-in default" :
     team.data?.source === "user" ? projectMode ? "User default (inherited)" : "User default" : "Loading…";
@@ -392,12 +428,12 @@ export function TeamPanel(
   const executionStatus = liveExecution?.status ?? selectedExecution?.agent.status ?? agentStatus;
   const executionAttention = liveExecution?.attentionReason ?? selectedExecution?.agent.attentionReason ?? agentAttention;
   const currentBusy = !!currentRun && (currentRun.status === "running" || !!currentRun.cleanupPending || currentExecution?.agent.status === "running");
-  const unconfiguredRoles = nodes.filter(node => !node.provider || !node.model).map(node => node.role);
+  const unconfiguredRoles = nodes.filter(node => node.role !== "conductor" && (!node.provider || !node.model)).map(node => node.role);
   const deployBlocker = agentStatus !== "idle" ? `Wait for the Conductor to become idle (currently ${agentStatus ?? "loading"}).` :
     currentRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
     currentBusy ? "Pause the current Mission before deploying a new team." :
     !nodes.some(node => node.role === "orchestrator") ? "Add an Orchestrator to the team." :
-    unconfiguredRoles.length ? `Choose a harness and model for: ${unconfiguredRoles.join(", ")}.` : "";
+    unconfiguredRoles.length ? `Choose a harness and model for: ${unconfiguredRoles.join(", ")}.` : availabilityBlocker;
   const permissionPending = (!!missionRun?.pendingPermissionIds?.length && executionStatus === "running") || executionAttention === "permission";
   const executingWork = (id: string) => executions.some(({ agent, run }) => run.workId === id &&
     (run.status === "running" || !!run.cleanupPending || agent.status === "running"));
@@ -453,9 +489,12 @@ export function TeamPanel(
     queryFn: () => rpcReviewMission({ agentId: agentId!, workId: launchReview!.id }),
     enabled: !!agentId && !!launchReview,
     staleTime: 0,
+    refetchInterval: 10000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
+  const reviewAvailabilityBlocked = !reviewQuery.data?.availability ||
+    reviewQuery.data.availability.some(role => role.status !== "ready");
   const queueQuery = useQuery({
     queryKey: ["ramblings-queue", props.host.id, agentId],
     queryFn: () => rpcQueue({ agentId: agentId!, action: { kind: "read" } }),
@@ -731,6 +770,9 @@ export function TeamPanel(
               </View>
               <Text style={muted}>
                 {node.provider || "No provider"} / {node.model || "No model"}
+              </Text>
+              <Text style={{ color: availability.data?.find(role => role.role === node.role)?.status === "ready" ? theme.colors.foregroundMuted : theme.colors.statusWarning }}>
+                {availability.data?.find(role => role.role === node.role)?.detail ?? "Checking daemon catalog…"}
               </Text>
               <Text style={muted}>{Object.entries(roleCapabilities(node)).map(([capability, access]) => `${capability}: ${access}`).join(" · ")}</Text>
                   <Text style={muted}>{roleSkills(node).join(", ") || "Role instructions only"}</Text>
@@ -1046,10 +1088,10 @@ export function TeamPanel(
                         </Pressable>)}
                       </View>
                       <ScrollView style={{ flex: 1, maxHeight: 300 }} contentContainerStyle={{ padding: 5 }}>
-                        {providers.error || models.error ? <Text style={{ color: theme.colors.statusDanger, padding: 8 }}>{String(providers.error || models.error)}</Text> : null}
+                        {providers.error || models.error || models.data?.error ? <Text style={{ color: theme.colors.statusDanger, padding: 8 }}>{String(providers.error || models.error || models.data?.error)}</Text> : null}
                         {providers.isPending || (catalogProvider && models.isPending) ? <Text style={muted}>Loading models…</Text> : null}
                         {!providers.isPending && !availableProviders.length ? <Text style={muted}>{isolatedPolicy || restrictedPolicy ? "No dedicated custom provider is available." : "No available supported providers."}</Text> : null}
-                        {(models.data?.models ?? []).filter(m => m.isSelectable !== false && (m.label + " " + m.id + " " + (m.description ?? "")).toLowerCase().includes(filter.toLowerCase())).map(model => <Pressable key={model.id} accessibilityRole="button" accessibilityLabel={model.label}
+                        {(models.error || models.data?.error ? [] : models.data?.models ?? []).filter(m => m.isSelectable !== false && (m.label + " " + m.id + " " + (m.description ?? "")).toLowerCase().includes(filter.toLowerCase())).map(model => <Pressable key={model.id} accessibilityRole="button" accessibilityLabel={model.label}
                           onPress={() => {
                             if (!catalogProvider) return;
                             change(active.role, { provider: catalogProvider, model: model.id,
@@ -1125,6 +1167,14 @@ export function TeamPanel(
           <Text style={muted}>Current: {currentSource}</Text>
           {draft ? <Text style={{ color: theme.colors.statusWarning }}>Selecting another preset replaces your unsaved configuration.</Text> : null}
           {presetError ? <Text style={{ color: theme.colors.statusDanger }}>{presetError}</Text> : null}
+          {presetSource === "project" && legacyPresets.data && (legacyPresets.data.team || legacyPresets.data.names.length > 0) ? <View style={{ gap: 6 }}>
+            <Text style={muted}>Legacy local configurations can be copied into this checkout. Existing repository files will never be overwritten; originals remain on this machine.</Text>
+            <TextInput value={migrationDestination} onChangeText={setMigrationDestination} placeholder="Optional new named preset" placeholderTextColor={theme.colors.foregroundMuted} style={{ ...text, padding: 8, borderWidth: 1, borderColor: theme.colors.border }} />
+            {legacyPresets.data.team ? button(migrationDestination.trim() ? "Copy legacy team as named preset" : "Copy legacy project team", () => void migrateLegacy(), presetBusy || (!!migrationDestination.trim() && !presetNameSchema.safeParse(migrationDestination.trim()).success)) : null}
+            {legacyPresets.data.names.length ? <>
+              {legacyPresets.data.names.map(name => <View key={name}>{button(`Copy legacy preset: ${name}`, () => void migrateLegacy(name), presetBusy || (!!migrationDestination.trim() && !presetNameSchema.safeParse(migrationDestination.trim()).success))}</View>)}
+            </> : null}
+          </View> : null}
           <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, overflow: "hidden" }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 10, borderBottomWidth: 1, borderColor: theme.colors.border }}>
               <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
@@ -1148,7 +1198,9 @@ export function TeamPanel(
                 {presetSource !== "builtin" && sourcePresets.data?.length === 0 ? <Text style={{ ...muted, padding: 8 }}>No saved presets yet.</Text> : null}
                 {(presetSource === "builtin"
                   ? [{ name: "@default", label: "Default team", detail: "Six built-in execution roles with predefined access" }]
-                  : (sourcePresets.data ?? []).map(name => ({ name, label: name, detail: "Saved preset" }))
+                  : (sourcePresets.data ?? []).map(name => ({ name, label: name, detail: presetSource === "project" && legacyPresets.data
+                    ? legacyPresets.data.repositoryNames.includes(name) ? "Repository preset" : "Legacy local preset · migrate to share"
+                    : "Saved preset" }))
                 ).filter(preset => preset.label.toLowerCase().includes(presetFilter.trim().toLowerCase())).map(preset => (
                     <Pressable key={preset.name} accessibilityRole="button" accessibilityLabel={preset.label}
                       disabled={presetBusy || save.isPending}
@@ -1265,6 +1317,7 @@ export function TeamPanel(
             <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 16, paddingBottom: 16 }}>
             <MissionReviewDetails work={launchReview} review={reviewQuery.isFetching ? undefined : reviewQuery.data} theme={theme} />
             {reviewQuery.error ? <Text style={{ color: theme.colors.statusDanger }}>{String(reviewQuery.error)}</Text> : null}
+            {!launchReview.mission?.proposal && reviewAvailabilityBlocked ? <Text style={{ color: theme.colors.statusWarning }}>{reviewQuery.data?.availability ? "Resolve unavailable harnesses or models first." : "Checking daemon harness and model catalog…"}</Text> : null}
             <Text style={muted}>Execution · {preference.data ? "Automatic continuation enabled" : "One turn at a time"}</Text>
             {launchReview.mission?.proposal ? <Text style={muted}>Confirming replaces the current objective and clears previous acceptance evidence. Execution requires a separate Start.</Text> : null}
             {!launchReview.mission?.proposal && reassessment === null ? <Text style={muted}>Add to Queue reuses a compatible team. Queue with New Team explicitly authorizes a new team when this Mission reaches the queue head.</Text> : null}
@@ -1278,8 +1331,8 @@ export function TeamPanel(
             {!launchReview.mission?.proposal && executionBlocker ? <Text style={{ color: theme.colors.statusWarning }}>{executionBlocker}</Text> : null}
             <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end" }}>
               {button("Cancel", () => { setLaunchReview(null); setReassessment(null); }, launch.isPending || queueAction.isPending)}
-              {button(launch.isPending ? "Please wait…" : launchReview.mission?.proposal ? "Confirm" : reassessment !== null ? "Reassess & resume" : "Start now", () => launch.mutate(launchReview.mission?.proposal ? "confirm" : "start"), launch.isPending || reviewQuery.isFetching || !!reviewQuery.error || reviewQuery.data?.work.revision !== launchReview.revision || (launchReview.mission?.proposal && agentStatus !== "idle") || missionRun?.status === "running" || !!missionRun?.cleanupPending || (!launchReview.mission?.proposal && !!executionBlocker) || (reassessment !== null && !reassessment.trim()))}
-              {!launchReview.mission?.proposal && reassessment === null ? ([false, true] as const).map(freshSession => button(freshSession ? "Queue with New Team" : "Add to Queue", () => queueAction.mutate({ kind: "add", workId: launchReview.id, fingerprint: reviewQuery.data!.fingerprint, freshSession }), queueAction.isPending || launch.isPending || reviewQuery.isFetching || !!reviewQuery.error || !reviewQuery.data || reviewQuery.data.work.revision !== launchReview.revision || !!reviewQuery.data.blocker || executingWork(launchReview.id))) : null}
+              {button(launch.isPending ? "Please wait…" : launchReview.mission?.proposal ? "Confirm" : reassessment !== null ? "Reassess & resume" : "Start now", () => launch.mutate(launchReview.mission?.proposal ? "confirm" : "start"), launch.isPending || reviewQuery.isFetching || !!reviewQuery.error || reviewQuery.data?.work.revision !== launchReview.revision || (launchReview.mission?.proposal && agentStatus !== "idle") || missionRun?.status === "running" || !!missionRun?.cleanupPending || (!launchReview.mission?.proposal && (!!executionBlocker || reviewAvailabilityBlocked)) || (reassessment !== null && !reassessment.trim()))}
+              {!launchReview.mission?.proposal && reassessment === null ? ([false, true] as const).map(freshSession => button(freshSession ? "Queue with New Team" : "Add to Queue", () => queueAction.mutate({ kind: "add", workId: launchReview.id, fingerprint: reviewQuery.data!.fingerprint, freshSession }), queueAction.isPending || launch.isPending || reviewQuery.isFetching || !!reviewQuery.error || !reviewQuery.data || reviewAvailabilityBlocked || reviewQuery.data.work.revision !== launchReview.revision || !!reviewQuery.data.blocker || executingWork(launchReview.id))) : null}
             </View>
           </> : null}
         </View>

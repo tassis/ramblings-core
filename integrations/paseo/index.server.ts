@@ -3,6 +3,9 @@ import type { PaseoApi } from "./server/paseo-types";
 import { draftingTool } from "./server/drafting";
 import { registerMissionExecution } from "./server/mission";
 import { currentContextTool } from "./server/context";
+import { teamAvailability } from "./server/team-availability";
+import { executionTeamSnapshot } from "./server/team-health";
+import { assertCoreAvailable, coreStatus } from "./server/core-status";
 import { createCollaborationTool, createCollaboratorFollowupTool } from "./server/collaboration";
 import { checkPrimaryPolicy, checkWorkerPolicy, findWorkerSnapshot, matchesNativeWorkerOptions, nativeWorkerOptions, openCodeKnownOptions, requireExplicitWorkerPolicy, roleLaunchWrap } from "./server/permissions";
 import {
@@ -17,6 +20,8 @@ import {
   nodeSchema,
   workKey,
   teamRpc,
+  coreStatusRpc,
+  teamAvailabilityRpc,
   saveTeamRpc,
   workRpc,
   previewRpc,
@@ -27,6 +32,8 @@ import {
   projectTeamRpc,
   projectTeamSaveRpc,
   projectTeamsRpc,
+  legacyPresetsRpc,
+  migratePresetRpc,
   permissionCheckRpc,
   prepareRestrictedProviderRpc,
   preparePrimaryProviderRpc,
@@ -52,10 +59,13 @@ import {
   readProjectTeam,
   saveProjectTeam,
   listProjectTeams,
+  legacyProjectPresets,
+  migrateProjectPreset,
   normalizeRoleAccessChanges,
 } from "./server/core";
 
 export default function contribute(server: PluginServerContext) {
+  server.handle(coreStatusRpc, async () => coreStatus());
   const missionExecution = registerMissionExecution(server);
   const harnessLabels: Record<string, string> = { opencode: "OC", omp: "OMP", pi: "Pi", codex: "Codex", claude: "Claude" };
   const profileLabel = (base: string, primary: boolean) => `${primary ? "Conductor" : "Worker"} · ${harnessLabels[base] ?? base}`;
@@ -84,6 +94,7 @@ export default function contribute(server: PluginServerContext) {
     return reconcileLabels;
   }
   server.handle(teamRpc, async (_, { paseo }) => {
+    assertCoreAvailable();
     try {
       await reconcileManagedLabels(paseo);
     } catch (error) {
@@ -95,10 +106,13 @@ export default function contribute(server: PluginServerContext) {
     return saveTeam(await prepareRoleAccess(nodes, readTeam(), paseo));
   });
   server.handle(projectTeamRpc, async ({ cwd }) => readProjectTeam(cwd));
+  server.handle(teamAvailabilityRpc, async ({ cwd, nodes }, { paseo }) => teamAvailability(nodes, cwd, paseo));
   server.handle(projectTeamSaveRpc, async ({ cwd, nodes }, { paseo }) => {
     return saveProjectTeam(cwd, await prepareRoleAccess(nodes, readProjectTeam(cwd).nodes, paseo));
   });
-  server.handle(projectTeamsRpc, async () => listProjectTeams());
+  server.handle(projectTeamsRpc, async ({ cwd }) => listProjectTeams(cwd));
+  server.handle(legacyPresetsRpc, async ({ cwd }) => legacyProjectPresets(cwd));
+  server.handle(migratePresetRpc, async ({ cwd, name, destination }) => migrateProjectPreset(cwd, name, destination));
   async function preparePrimary(provider: string, paseo: PaseoApi) {
     const id = `ramblings-${provider}-primary`;
     const { config } = await paseo.config.get();
@@ -205,6 +219,7 @@ export default function contribute(server: PluginServerContext) {
       throw new Error("Choose a native provider to start without a Ramblings role");
     const role = typeof explicit === "string" ? explicit : managedPrimary ? "conductor" : undefined;
     if (typeof role !== "string") return;
+    assertCoreAvailable();
     if (role === "conductor" && request.config.provider === "pi")
       throw new Error("Pi Conductor is not yet supported; choose OpenCode or OMP");
     if (role === "conductor" && ["opencode", "omp"].includes(request.config.provider)) {
@@ -217,7 +232,7 @@ export default function contribute(server: PluginServerContext) {
       request = { ...request, config: { ...request.config, provider } };
     }
     const projectTeam = request.metadata?.[projectTeamKey];
-    const selectedTeam = projectTeam || role === "conductor"
+    const selectedTeam = (projectTeam && !request.metadata?.[deploymentRootKey]) || role === "conductor"
       ? readProjectTeam(request.config.cwd)
       : undefined;
     if (
@@ -282,11 +297,15 @@ export default function contribute(server: PluginServerContext) {
       const wrap = await roleLaunchWrap(saved, request.cwd, context.paseo, request.agentId);
       return wrap ? { ...request, wrap } : undefined;
     }
+    assertCoreAvailable();
     if (role === "conductor" && ["omp", "pi"].includes(request.provider))
       throw new Error("Create a managed Conductor to apply the required discussion access; the previous session remains available in history");
     const saved = request.metadata[roleConfigKey];
     const projectTeam = request.metadata[projectTeamKey];
-    const selectedTeam = projectTeam ? readProjectTeam(request.cwd) : undefined;
+    const snapshot = role === "orchestrator"
+      ? executionTeamSnapshot(request.metadata)
+      : undefined;
+    const selectedTeam = projectTeam && !snapshot && !request.metadata[deploymentRootKey] ? readProjectTeam(request.cwd) : undefined;
     if (selectedTeam && (selectedTeam.id !== projectTeam || !selectedTeam.overridden) &&
         !request.metadata[executionTeamKey] && !request.metadata[deploymentNodesKey] && !request.metadata[deploymentRootKey])
       throw new Error("Selected Ramblings project team is unavailable");
@@ -294,7 +313,7 @@ export default function contribute(server: PluginServerContext) {
       ? conductorNode(request.provider, saved === undefined ? "" : nodeSchema.parse(saved).model, !supportedProviders.includes(request.provider))
       :
       saved === undefined
-        ? roleNode(role, selectedTeam?.nodes)
+        ? roleNode(role, snapshot ?? selectedTeam?.nodes)
         : nodeSchema.parse(saved);
     if (node.role !== role)
       throw new Error("Saved Ramblings role differs from selection");
@@ -333,9 +352,6 @@ export default function contribute(server: PluginServerContext) {
     if (wrap && request.wrap && JSON.stringify(wrap) !== JSON.stringify(request.wrap))
       throw new Error("Conflicting execution wrappers; refusing isolated worker launch");
     const workId = request.metadata[workKey];
-    const snapshot = role === "orchestrator"
-      ? teamSchema.safeParse(request.metadata[executionTeamKey] ?? request.metadata[deploymentNodesKey]).data
-      : undefined;
     const nodes = snapshot ?? selectedTeam?.nodes ?? readTeam();
     return {
       ...request,

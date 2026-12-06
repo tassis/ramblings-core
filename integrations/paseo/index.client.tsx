@@ -19,13 +19,16 @@ import {
 } from "./shared/contract";
 import { TeamPanel } from "./client/panel";
 import { MissionReviewScreen } from "./client/mission-review";
+import { CoreSetupGate, useCoreStatus } from "./client/core-setup";
 
 function RolePicker({ theme, host }: PluginComposerItemProps) {
   const composer = useComposer();
+  const core = useCoreStatus(host.id);
   const rpc = useRpc(teamRpc);
   const team = useQuery({
     queryKey: ["ramblings-team", host.id],
     queryFn: () => rpc({}),
+    enabled: core.data?.status === "ready" && !core.error,
   });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -33,6 +36,8 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
   const managedPrimary = isManagedPrimary(composer.agent.provider);
   const optedOut = composer.agent.metadata[roleOptOutKey] === true;
   const current = explicit ?? (composer.context !== "agent" && managedPrimary && !optedOut ? "conductor" : undefined);
+  if (core.data?.status !== "ready" || core.error)
+    return <Text style={{ color: theme.colors.foregroundMuted }}>Ramblings: {core.isPending ? "checking Core…" : "Setup required · Open Ramblings"}</Text>;
   if (composer.context === "agent")
     return typeof current === "string" ? (
       <Text style={{ color: theme.colors.foregroundMuted }}>
@@ -109,20 +114,21 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
 export default function contribute(client: PluginClientContext) {
   const openReview = (params: { agentId: string; workId: string; workspaceId: string }) =>
     client.openScreen({ screenId: "mission-review", params });
-  client.addScreen({ id: "mission-review", title: "Review Mission / Plan", Component: MissionReviewScreen });
+  client.addScreen({ id: "mission-review", title: "Review Mission / Plan", Component: props =>
+    <CoreSetupGate hostId={props.host.id} theme={props.theme}><MissionReviewScreen {...props} /></CoreSetupGate> });
   client.addWorkspacePanel({
     id: "team",
     title: "Ramblings",
     icon: "Users",
     locations: ["explorer", "workspace"],
-    Component: props => <TeamPanel {...props} openReview={openReview} />,
+    Component: props => <CoreSetupGate hostId={props.host.id} theme={props.theme}><TeamPanel {...props} openReview={openReview} /></CoreSetupGate>,
   });
   client.addAgentPanel({
     id: "work",
     title: "Ramblings Work",
     icon: "ListChecks",
     locations: ["explorer", "workspace"],
-    Component: props => <TeamPanel {...props} openReview={openReview} />,
+    Component: props => <CoreSetupGate hostId={props.host.id} theme={props.theme}><TeamPanel {...props} openReview={openReview} /></CoreSetupGate>,
   });
   client.addCommandCenterItem({
     id: "open-team",

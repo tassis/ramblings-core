@@ -3,6 +3,14 @@
 Requires OMP and the standalone `ramblings` executable. Activate explicitly
 for a launch using OMP's native extension and model flags:
 
+For a release installation or update, follow the
+[verified installer](../../README.md#install-from-a-release) with
+`--integration omp` (Bash) or `-Integration omp` (PowerShell).
+It extracts the matching versioned extension and prints its entry path.
+Select that path explicitly for future OMP launches; it does not alter
+existing launch configuration or session history. The Core executable must
+be on the OMP host's PATH or selected with `RAMBLINGS_BIN`.
+
 ```sh
 RAMBLINGS_OWNER=omp \
 RAMBLINGS_PRESET='{"role":"conductor","skills":["brainstorming","brief-writing","objective-alignment"]}' \

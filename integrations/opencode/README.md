@@ -3,6 +3,17 @@
 Requires OpenCode V2 and the standalone `ramblings` executable on the server
 host (`RAMBLINGS_BIN` may specify an absolute executable path).
 
+For a release installation or update, follow the
+[verified installer](../../README.md#install-from-a-release) with
+`--integration opencode` (Bash) or `-Integration opencode` (PowerShell).
+It places the matching versioned package and locked runtime dependencies in
+the user-local integration directory and prints the file URI to configure.
+Explicitly replace only the Ramblings plugin entry with that versioned
+path; configuration, other plugins and session history remain untouched.
+Run the installer on the OpenCode server host and check that its PATH or
+`RAMBLINGS_BIN` points to the matching Core executable. Source development
+continues to support the local package path below.
+
 Install this local package using OpenCode's normal plugin configuration
 (`plugins: ["file:///absolute/path/to/integrations/opencode"]`).
 Copy `presets.example.json` to

@@ -1,6 +1,18 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const coreStatusSchema = z.object({
+  status: z.enum(["ready", "missing", "incompatible", "unavailable"]),
+  required: z.string(), version: z.string().nullable(), executable: z.string(),
+  platform: z.string(), arch: z.string(), detail: z.string(), command: z.string().nullable(),
+});
+export type CoreStatus = z.infer<typeof coreStatusSchema>;
+export const coreStatusRpc = defineRpc({
+  name: "core.status",
+  input: z.object({}),
+  output: coreStatusSchema,
+});
+
 export const roleKey = "ramblings-paseo.role";
 export const roleOptOutKey = "ramblings-paseo.role-opt-out";
 export const workKey = "ramblings-paseo.work";
@@ -178,6 +190,16 @@ export const teamSchema = z
     (nodes) => new Set(nodes.map((n) => n.role)).size === nodes.length,
     "Duplicate role",
   );
+export const teamAvailabilitySchema = z.array(z.object({
+  role: z.string(), provider: z.string(), model: z.string(),
+  status: z.enum(["ready", "missing", "disabled", "unsupported", "unknown"]),
+  detail: z.string(),
+}));
+export const teamAvailabilityRpc = defineRpc({
+  name: "team.availability",
+  input: z.object({ cwd: z.string().min(1), nodes: teamSchema }),
+  output: teamAvailabilitySchema,
+});
 export const permissionCheckRpc = defineRpc({
   name: "permission.check",
   input: z.object({ cwd: z.string().min(1), node: nodeSchema }),
@@ -365,7 +387,7 @@ export const missionReviewRpc = defineRpc({
   input: z.object({ agentId: z.string(), workId: z.string() }),
   output: z.object({
     work: workSchema, plan: z.string().optional(), fingerprint: z.string(), blocker: z.string().optional(),
-    team: teamSchema, cwd: z.string(),
+    team: teamSchema, cwd: z.string(), availability: teamAvailabilitySchema.optional(),
   }),
 });
 export const missionQueueRpc = defineRpc({
@@ -399,6 +421,7 @@ export const projectTeamRpc = defineRpc({
     id: z.string(),
     nodes: teamSchema,
     overridden: z.boolean(),
+    source: z.enum(["repository", "legacy", "inherited"]),
   }),
 });
 export const projectTeamSaveRpc = defineRpc({
@@ -408,10 +431,20 @@ export const projectTeamSaveRpc = defineRpc({
 });
 export const projectTeamsRpc = defineRpc({
   name: "team.project.list",
-  input: z.object({}),
+  input: z.object({ cwd: z.string().min(1) }),
   output: z.array(
     z.object({ id: z.string(), name: z.string(), nodes: teamSchema }),
   ),
+});
+export const legacyPresetsRpc = defineRpc({
+  name: "preset.project.legacy",
+  input: z.object({ cwd: z.string().min(1) }),
+  output: z.object({ team: z.boolean(), names: z.array(presetNameSchema), repositoryNames: z.array(presetNameSchema) }),
+});
+export const migratePresetRpc = defineRpc({
+  name: "preset.project.migrate",
+  input: z.object({ cwd: z.string().min(1), name: presetNameSchema.optional(), destination: presetNameSchema.optional() }),
+  output: z.boolean(),
 });
 export const saveTeamRpc = defineRpc({
   name: "team.save",

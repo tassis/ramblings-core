@@ -1,6 +1,8 @@
 {
   "id": "ramblings-paseo",
-  "media": [],
+  "description": "Configure native agent teams and track reviewed missions with the standalone Ramblings Core.",
+  "icon": "media/icon.png",
+  "media": ["media/team.png", "media/mission.png"],
   "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]],
   "requirements": {
     "paseo": ">=0.19.1"

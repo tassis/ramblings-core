@@ -9,7 +9,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const version = "0.1.0-dev"
+// Release builds replace this value with the immutable release tag version.
+var version = "0.1.0-dev"
 
 func newRoot() *cobra.Command {
 	root := &cobra.Command{Use: "ramblings", Short: "Portable agent roles, skills and work tracking", Version: version, SilenceUsage: true, SilenceErrors: true, Args: cobra.NoArgs, RunE: showHelp}
