@@ -37,6 +37,10 @@ import {
   presetReadRpc,
   presetSaveRpc,
   deployPresetRpc,
+  teamHealthRpc,
+  recoverRoleRpc,
+  abandonDeploymentRpc,
+  pendingDeploymentKey,
   permissionCheckRpc,
   prepareRestrictedProviderRpc,
   preparePrimaryProviderRpc,
@@ -45,6 +49,7 @@ import {
   projectTeamRpc,
   projectTeamSaveRpc,
   missionControlRpc,
+  missionExecutionsRpc,
   missionPreferenceRpc,
   missionHandoffRpc,
   executionAgentKey,
@@ -70,6 +75,7 @@ export function TeamPanel(
   const rpcProject = useRpc(projectTeamRpc);
   const rpcProjectSave = useRpc(projectTeamSaveRpc);
   const rpcMission = useRpc(missionControlRpc);
+  const rpcExecutions = useRpc(missionExecutionsRpc);
   const rpcPreference = useRpc(missionPreferenceRpc);
   const rpcHandoff = useRpc(missionHandoffRpc);
   const rpcBind = useRpc(workBindRpc);
@@ -82,6 +88,9 @@ export function TeamPanel(
   const rpcPresetRead = useRpc(presetReadRpc);
   const rpcPresetSave = useRpc(presetSaveRpc);
   const rpcDeploy = useRpc(deployPresetRpc);
+  const rpcHealth = useRpc(teamHealthRpc);
+  const rpcRecoverRole = useRpc(recoverRoleRpc);
+  const rpcAbandonDeployment = useRpc(abandonDeploymentRpc);
   const rpcPermissionCheck = useRpc(permissionCheckRpc);
   const rpcPrepareProvider = useRpc(prepareRestrictedProviderRpc);
   const rpcPreparePrimary = useRpc(preparePrimaryProviderRpc);
@@ -336,15 +345,11 @@ export function TeamPanel(
   const agentStatus = useAgent(agentId ?? "", (agent) => agent.status);
   const agentAttention = useAgent(agentId ?? "", (agent) => agent.attentionReason);
   const storedLinkedId = useAgent(agentId ?? "", (agent) => agent.metadata[executionAgentKey]);
+  const pendingDeployment = useAgent(agentId ?? "", (agent) => agent.metadata[pendingDeploymentKey]);
   const linkedAgent = useAgent(typeof storedLinkedId === "string" ? storedLinkedId : "");
   const linkedWorkspace = useWorkspace(linkedAgent?.workspaceId ?? "");
   const linkedId = linkedAgent && linkedWorkspace && !linkedWorkspace.archivingAt && !linkedAgent.metadata[retiredExecutionKey] ? linkedAgent.id : null;
   const [showTeamEditor, setShowTeamEditor] = useState(false);
-  const executionId = agentRole === "conductor" && typeof linkedId === "string" ? linkedId : agentId;
-  const linkedRun = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.metadata[missionRunKey]);
-  const linkedStatus = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.status);
-  const linkedAttention = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.attentionReason);
-  const linkedWork = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.metadata[workKey]);
   const linkedWorkspaceId = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.workspaceId);
   const parentId = useAgent(agentId ?? "", (agent) => agent.parentAgentId);
   const parentRole = useAgent(parentId ?? "", (agent) => agent.metadata[roleKey]);
@@ -355,24 +360,44 @@ export function TeamPanel(
     groupBy: agent => agent.parentAgentId ?? "",
     orderBy: "createdAt",
   });
-  const missionRun = missionRunSchema.safeParse(executionId !== agentId ? linkedRun : rawRun).data;
+  const ownRun = missionRunSchema.safeParse(rawRun).data;
+  const item = works.data?.find((w) => w.id === selected);
+  // Work IDs are project-scoped by the Core list. Native execution metadata
+  // remains attached to its original session even when another Mission starts.
+  const executionQuery = useQuery({
+    queryKey: ["ramblings-executions", props.host.id, cwd],
+    queryFn: () => rpcExecutions({ cwd: cwd! }),
+    enabled: !!cwd,
+    refetchInterval: 1500,
+  });
+  const executions = executionQuery.data ?? [];
+  const currentExecution = executions.find(entry => entry.run.status === "running" || entry.run.cleanupPending || entry.agent.status === "running") ??
+    executions.find(entry => entry.agent.id === (agentRole === "conductor" ? linkedId : agentId));
+  const currentRun = currentExecution?.run;
+  const currentWork = works.data?.find(work => work.id === currentRun?.workId);
+  const selectedExecutions = executions.filter(entry => entry.run.workId === item?.id);
+  const selectedExecution = item ? selectedExecutions.length === 1 ? selectedExecutions[0] : undefined : currentExecution;
+  const missionRun = selectedExecution?.run;
+  const executionId = selectedExecution?.agent.id ?? agentId;
+  const liveExecution = useAgent(selectedExecution?.agent.id ?? "");
+  const executionStatus = liveExecution?.status ?? selectedExecution?.agent.status ?? agentStatus;
+  const executionAttention = liveExecution?.attentionReason ?? selectedExecution?.agent.attentionReason ?? agentAttention;
+  const currentBusy = !!currentRun && (currentRun.status === "running" || !!currentRun.cleanupPending || currentExecution?.agent.status === "running");
   const unconfiguredRoles = nodes.filter(node => !node.provider || !node.model).map(node => node.role);
   const deployBlocker = agentStatus !== "idle" ? `Wait for the Conductor to become idle (currently ${agentStatus ?? "loading"}).` :
-    missionRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
-    missionRun?.status === "running" ? "Pause the current Mission before deploying a new team." :
+    currentRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
+    currentBusy ? "Pause the current Mission before deploying a new team." :
     !nodes.some(node => node.role === "orchestrator") ? "Add an Orchestrator to the team." :
     unconfiguredRoles.length ? `Choose a harness and model for: ${unconfiguredRoles.join(", ")}.` : "";
-  const executionStatus = executionId !== agentId ? linkedStatus : agentStatus;
-  const executionAttention = executionId !== agentId ? linkedAttention : agentAttention;
   const permissionPending = (!!missionRun?.pendingPermissionIds?.length && executionStatus === "running") || executionAttention === "permission";
-  const item = works.data?.find((w) => w.id === selected);
-  const executingWork = (id: string) => missionRun?.workId === id &&
-    (missionRun.status === "running" || !!missionRun.cleanupPending || executionStatus === "running");
+  const executingWork = (id: string) => executions.some(({ agent, run }) => run.workId === id &&
+    (run.status === "running" || !!run.cleanupPending || agent.status === "running"));
   const canEditChecklist = !!item && agentRole === "conductor" && boundWork === item.id &&
     ["draft", "active"].includes(item.status) && !executingWork(item.id);
   const missionControl = useMutation({
     mutationFn: (action: "start" | "pause" | "cancel" | "recover" | "cleanup") =>
       rpcMission({ agentId: executionId!, action, workId: item?.id, revision: action === "start" ? item?.revision : undefined, runId: missionRun?.id }),
+    onSuccess: () => { void executionQuery.refetch(); },
     onError: (e) => setError(String(e)),
   });
   const mission = item?.mission?.confirmed?.at(-1);
@@ -382,11 +407,13 @@ export function TeamPanel(
   const previousClosed = previousWork?.status === "archived" || previousWork?.status === "completed";
   const [reassessment, setReassessment] = useState<string | null>(null);
   const executionBlocker = item && (missionStartBlocker(item, reassessment !== null) ??
-    (missionRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
-      permissionPending && (executionId === agentId ? boundWork : linkedWork) === item.id ? "Resolve the native provider permission request first." :
-      agentStatus !== "idle" ? "Wait until the current agent is idle." :
-      agentRole === "conductor" && linkedWork === item.id && executionStatus !== "idle" ? "Wait until the Orchestrator is idle." :
-      agentRole === "conductor" && linkedWork !== item.id && missionRun?.status === "paused" && !previousClosed ? "Finish or cancel the previous Mission first." : undefined));
+    (executionQuery.isPending || executionQuery.error ? "Wait for the project execution state to load." :
+      selectedExecutions.length > 1 ? "Multiple execution sessions match this Mission; review its original session." :
+      currentBusy && currentRun?.workId !== item.id ? "Stop the current Mission and resolve its execution cleanup first." :
+      missionRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
+      permissionPending && missionRun?.workId === item.id ? "Resolve the native provider permission request first." :
+      (agentRole === "orchestrator" ? !["idle", "closed", "error"].includes(agentStatus ?? "") : agentStatus !== "idle") ? "Wait until the current agent is idle." :
+      selectedExecution && !["idle", "closed", "error"].includes(executionStatus ?? "") ? "Wait until the Orchestrator is idle." : undefined));
   const [workEditor, setWorkEditor] = useState<(WorkEditorValue & { workId: string; revision: number }) | null>(null);
   const [workEditorError, setWorkEditorError] = useState("");
   const openWorkEditor = (editor: WorkEditorValue) => {
@@ -438,7 +465,9 @@ export function TeamPanel(
       const reviewed = launchReview!;
       if (item?.id !== reviewed.id || item.revision !== reviewed.revision)
         throw new Error("Mission changed. Close and reopen the review.");
-      if (boundWork !== reviewed.id)
+      const separateExecution = agentRole === "conductor" || !!ownRun && (ownRun.workId !== reviewed.id || agentStatus === "closed" || agentStatus === "error") ||
+        !!selectedExecution && selectedExecution.agent.id !== agentId;
+      if (boundWork !== reviewed.id && (agentRole === "conductor" || !separateExecution))
         await rpcBind({ agentId: agentId!, workId: reviewed.id });
       if (action === "confirm") {
         const revision = await rpcConfirm({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision });
@@ -450,12 +479,13 @@ export function TeamPanel(
         return;
       }
       const changedPrerequisites = reassessment?.trim() || undefined;
-      if (agentRole === "conductor" && linkedWork !== reviewed.id)
+      if (separateExecution)
         await rpcHandoff({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision, reassessment: changedPrerequisites });
       else
         await rpcMission({ agentId: executionId!, action: changedPrerequisites ? "reassess" : "start", workId: reviewed.id, revision: reviewed.revision, runId: missionRun?.id, reassessment: changedPrerequisites });
       setLaunchReview(null);
       setReassessment(null);
+      void executionQuery.refetch();
     },
     onMutate: () => setLaunchError(""),
     onError: error => setLaunchError(String(error)),
@@ -468,8 +498,27 @@ export function TeamPanel(
       return rpcDeploy({ agentId: agentId!, nodes: configuration, project, replace, expectedAgentId });
     },
     onMutate: () => setError(""),
-    onSuccess: () => setShowTeamEditor(false),
-    onError: (e) => setError(String(e)),
+    onSuccess: () => { setShowTeamEditor(false); setShowHealth(true); void health.refetch(); },
+    onError: (e) => { setError(String(e)); setHealthError(String(e)); setShowTeamEditor(false); setShowHealth(true); void health.refetch(); },
+  });
+  const [showHealth, setShowHealth] = useState(false);
+  const [healthError, setHealthError] = useState("");
+  const health = useQuery({
+    queryKey: ["ramblings-team-health", props.host.id, agentId],
+    queryFn: () => rpcHealth({ agentId: agentId! }),
+    enabled: !!agentId && (agentRole === "conductor" || agentRole === "orchestrator"),
+    refetchInterval: showHealth ? 2000 : 5000,
+  });
+  const recover = useMutation({
+    mutationFn: (role: string) => rpcRecoverRole({ agentId: agentId!, rootId: health.data!.rootId!, role }),
+    onMutate: () => setHealthError(""),
+    onSuccess: () => { void health.refetch(); },
+    onError: error => { setHealthError(String(error)); void health.refetch(); },
+  });
+  const abandon = useMutation({
+    mutationFn: () => rpcAbandonDeployment({ agentId: agentId!, rootId: String(pendingDeployment) }),
+    onSuccess: () => { setHealthError(""); void health.refetch(); },
+    onError: error => setHealthError(String(error)),
   });
   const text = { color: theme.colors.foreground };
   const muted = { color: theme.colors.foregroundMuted };
@@ -512,22 +561,22 @@ export function TeamPanel(
     } catch (error) { setPresetError(String(error)); }
     finally { setPresetBusy(false); }
   };
-  const openImplementation = () => {
-    if (!executionId || !agentId) return;
+  const openImplementation = (targetId = currentExecution?.agent.id ?? linkedId ?? agentId, targetWorkspaceId = currentExecution?.agent.workspaceId ?? linkedWorkspaceId) => {
+    if (!targetId || !agentId) return;
     try {
-      if (agentRole === "conductor" && linkedWorkspaceId && linkedWorkspaceId !== workspaceId) {
+      if (targetWorkspaceId && targetWorkspaceId !== workspaceId) {
         if (!props.navigation) throw new Error("This client does not support workspace navigation");
-        props.navigation.openWorkspace({ workspaceId: linkedWorkspaceId });
+        props.navigation.openWorkspace({ workspaceId: targetWorkspaceId });
         return;
       }
       const discussion = workspaceLayout.get().tabs.find(tab => tab.panelId === "paseo/agent" && tab.params.agentId === agentId);
-      const root = workspaceLayout.get().tabs.find(tab => tab.panelId === "paseo/agent" && tab.params.agentId === executionId);
-      const target = { panelId: "paseo/agent", params: { agentId: executionId } };
+      const root = workspaceLayout.get().tabs.find(tab => tab.panelId === "paseo/agent" && tab.params.agentId === targetId);
+      const target = { panelId: "paseo/agent", params: { agentId: targetId } };
       const separate = agentRole === "conductor" && !!discussion?.paneId;
       const location = separate && root?.paneId === discussion.paneId
         ? workspaceLayout.move(root.id, { type: "split", paneId: discussion.paneId!, side: "right" })
         : workspaceLayout.open(target, { placement: separate ? { type: "split", paneId: discussion.paneId!, side: "right" } : { type: "beside" }, intent: "background" });
-      const descendants = new Set<string>([executionId]);
+      const descendants = new Set<string>([targetId]);
       const visit = (id: string) => {
         for (const child of agentGroups.find(group => group.key === id)?.items ?? []) {
           if (descendants.has(child.id)) continue;
@@ -535,9 +584,9 @@ export function TeamPanel(
           visit(child.id);
         }
       };
-      visit(executionId);
+      visit(targetId);
       for (const id of descendants) {
-        if (id === executionId) continue;
+        if (id === targetId) continue;
         const existing = workspaceLayout.get().tabs.find(tab => tab.panelId === "paseo/agent" && tab.params.agentId === id);
         if (location.paneId && existing && existing.paneId !== location.paneId)
           workspaceLayout.move(existing.id, { type: "pane", paneId: location.paneId });
@@ -564,23 +613,33 @@ export function TeamPanel(
           <ActivityIndicator size="small" color={theme.colors.accent} />
           <Text style={text}>Deploying…</Text>
         </View> : button(agentRole === "conductor" ? linkedId ? "Deploy new team" : "Deploy team" : "Configure team", () => { setSaveToProject(projectMode); setShowTeamEditor(true); }, save.isPending)}
-        {agentRole === "conductor" && typeof linkedId === "string" ? button("Open implementation", openImplementation) : null}
+        {agentRole === "conductor" && (linkedId || currentExecution) ? button("Open implementation", () => openImplementation()) : null}
+        {agentId && (agentRole === "conductor" || agentRole === "orchestrator") ? button(
+          pendingDeployment ? "Team health · Partial deployment" : health.error || health.data?.partial ? "Team health · Attention" : health.data?.rootId ? "Team health · Ready" : "Team health",
+          () => { setHealthError(""); setShowHealth(true); void health.refetch(); },
+        ) : null}
         {agentRole === "orchestrator" && parentRole === "conductor" && parentWorkspaceId && parentWorkspaceId !== workspaceId && props.navigation
           ? button("Back to Conductor", () => props.navigation!.openWorkspace({ workspaceId: parentWorkspaceId })) : null}
         </View>
         <Pressable accessibilityRole="button" accessibilityLabel={overlay ? "Hide Missions" : "Show Missions"} accessibilityState={{ expanded: overlay }}
           onPress={() => setOverlay(value => !value)} style={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 8, margin: 3, borderRadius: 6, backgroundColor: overlay ? theme.colors.surface2 : theme.colors.surface1 }}>
           <Icon name={overlay ? "PanelRightClose" : "PanelRightOpen"} size={15} color={theme.colors.foreground} />
-          <Text style={text}>Missions{missionRun ? ` · ${missionRun.status}` : ""}</Text>
+          <Text style={text}>Missions{currentRun ? ` · ${currentRun.status}` : ""}</Text>
         </Pressable>
+      </View>
+      <View style={{ padding: 8, gap: 3, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8 }}>
+        <Text style={{ ...muted, fontSize: 12, fontWeight: "600" }}>Current Mission</Text>
+        <Text style={{ ...text, fontWeight: "600" }}>{currentWork?.title ?? (executionQuery.isPending ? "Loading execution…" : executionQuery.error ? "Execution state unavailable" : "No current Mission")}</Text>
+        {currentWork && currentRun ? <Text style={muted}>{missionStatus(currentWork, currentRun)}</Text> : null}
+        {item && item.id !== currentWork?.id ? <Text style={muted}>Viewing: {item.title}</Text> : null}
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
         <Icon name={currentSource === "Project" ? "Folder" : currentSource === "Built-in default" ? "Layers" : "User"} size={13} color={theme.colors.foregroundMuted} />
         <Text style={{ ...muted, fontSize: 12 }}>Current: {currentSource}</Text>
         {draft ? <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>· Unsaved changes</Text> : null}
       </View>
-      {error || team.error || works.error ? (
-        <Text style={text}>{error || String(team.error || works.error)}</Text>
+      {error || team.error || works.error || executionQuery.error ? (
+        <Text style={text}>{error || String(team.error || works.error || executionQuery.error)}</Text>
       ) : null}
       <View style={{ flex: 1, minHeight: 0, marginTop: 10, position: "relative", overflow: "hidden" }}>
         {linkedId || agentRole === "orchestrator" ? <View style={{ flex: 1, minHeight: 0 }}>
@@ -666,7 +725,7 @@ export function TeamPanel(
               {deployBlocker ? <Text style={{ color: theme.colors.statusWarning }}>{deployBlocker}</Text> : null}
               <Text style={muted}>Deploy stages every configured role. Starting a Mission without deploying creates collaborators only when needed.</Text>
               {linkedId ? <Text style={muted}>Deploy creates fresh sessions and retains the previous workspace.</Text> : null}
-              {button(deploy.isPending ? "Deploying…" : linkedId ? "Deploy new team" : "Deploy", () => deploy.mutate({ replace: !!linkedId, expectedAgentId: linkedId ?? undefined, saveProject: draft ? saveToProject : undefined }), !!deployBlocker || deploy.isPending || save.isPending || (!!draft && saveToProject && !cwd))}
+              {button(deploy.isPending ? "Deploying…" : linkedId ? "Deploy new team" : "Deploy", () => deploy.mutate({ replace: !!linkedId, expectedAgentId: linkedId ?? undefined, saveProject: draft ? saveToProject : undefined }), !!pendingDeployment || !!deployBlocker || deploy.isPending || save.isPending || (!!draft && saveToProject && !cwd))}
             </> : null}
           </Modal.Content>
         </Modal>
@@ -701,15 +760,16 @@ export function TeamPanel(
                 : null}
             </View>
           ) : null}
-          {!item ? <MissionList works={works.data ?? []} run={missionRun} boundWork={boundWork} theme={theme}
+          {!item ? <MissionList works={works.data ?? []} runs={executions.map(entry => entry.run)} boundWork={boundWork} theme={theme}
             onSelect={id => { setSelected(id); props.tab.setState({ mode, selected: id, projectMode }); }} /> : null}
           {item ? (
             <View key={item.id} style={{ padding: 8, gap: 6 }}>
               <Text style={{ ...text, fontSize: 18, fontWeight: "600" }}>{item.title}</Text>
               <Text style={muted}>{missionStatus(item, missionRun)}</Text>
+              {selectedExecution && selectedExecution.agent.id !== agentId ? button("Open this Mission's execution", () => openImplementation(selectedExecution.agent.id, selectedExecution.agent.workspaceId)) : null}
               {missionRun?.workId === item.id && permissionPending ? <Text style={{ color: theme.colors.statusWarning }}>Provider permission request: resolve it in the native agent session before resuming. Ramblings does not approve permissions.</Text> : null}
               {missionRun?.workId === item.id && executionStatus === "error" ? <Text style={{ color: theme.colors.statusDanger }}>Runtime failure: inspect the native session and reopen it before resuming.</Text> : null}
-              {agentId && boundWork !== item.id
+              {agentId && boundWork !== item.id && !(ownRun && ownRun.workId !== item.id)
                 ? button(
                     "Bind only (for editing)",
                     () =>
@@ -825,6 +885,26 @@ export function TeamPanel(
         </View>
         </ScrollView></Animated.View> : null}
       </View>
+      <Modal title="Team health" open={showHealth} onOpenChange={open => { if (!open && !recover.isPending) setShowHealth(false); }}>
+        <Modal.Content>
+          <Text style={text}>{pendingDeployment ? "Partial deployment — successful sessions retained" : health.data?.rootId ? health.data.partial ? "Team needs attention" : "Team ready" : "No implementation team deployed"}</Text>
+          {health.isPending ? <ActivityIndicator color={theme.colors.accent} /> : null}
+          {healthError || health.error ? <Text style={{ color: theme.colors.statusDanger }}>{healthError || String(health.error)}</Text> : null}
+          {health.data?.roles.map(role => <View key={role.role} style={{ gap: 4, padding: 8, borderBottomWidth: 1, borderColor: theme.colors.border }}>
+            <Text style={{ ...text, fontWeight: "600" }}>{role.role} · {role.status}</Text>
+            <Text style={muted}>{role.detail}</Text>
+            {role.agentId ? <Text selectable style={muted}>{role.agentId}</Text> : null}
+            {role.canRecover ? button(`Recover ${role.role}`, () => recover.mutate(role.role), recover.isPending || currentBusy) : null}
+          </View>)}
+          {pendingDeployment && health.data && !health.data.partial && health.data.rootId ? button("Finish deployment", () => recover.mutate("orchestrator"), recover.isPending || currentBusy) : null}
+          {pendingDeployment ? <>
+            <Text style={muted}>Abandoning this attempt keeps its sessions and history. You can explicitly deploy again.</Text>
+            {button("Abandon partial deployment", () => abandon.mutate(), abandon.isPending || recover.isPending || currentBusy)}
+          </> : null}
+          {button("Refresh", () => void health.refetch(), recover.isPending)}
+          {button("Close", () => setShowHealth(false), recover.isPending)}
+        </Modal.Content>
+      </Modal>
               {active ? (
                 <Modal title={`Edit ${active.role}`} open onOpenChange={open => { if (!open && !save.isPending && !preparingAccess) { setDraft(editorDraft); setEditing(null); setModelPicker(false); } }}>
                   <Modal.Content>
@@ -1120,7 +1200,7 @@ export function TeamPanel(
             </> : null}
             {launchError ? <Text style={{ color: theme.colors.statusDanger }}>{launchError}</Text> : null}
             {!launchReview.mission?.proposal && executionBlocker ? <Text style={{ color: theme.colors.statusWarning }}>{executionBlocker}</Text> : null}
-            {button(launch.isPending ? "Please wait…" : launchReview.mission?.proposal ? "Confirm Mission" : reassessment !== null ? "Reassess & resume" : "Start Mission", () => launch.mutate(launchReview.mission?.proposal ? "confirm" : "start"), launch.isPending || agentStatus !== "idle" || missionRun?.status === "running" || !!missionRun?.cleanupPending || (!launchReview.mission?.proposal && !!executionBlocker) || (reassessment !== null && !reassessment.trim()))}
+            {button(launch.isPending ? "Please wait…" : launchReview.mission?.proposal ? "Confirm Mission" : reassessment !== null ? "Reassess & resume" : "Start Mission", () => launch.mutate(launchReview.mission?.proposal ? "confirm" : "start"), launch.isPending || (launchReview.mission?.proposal && agentStatus !== "idle") || missionRun?.status === "running" || !!missionRun?.cleanupPending || (!launchReview.mission?.proposal && !!executionBlocker) || (reassessment !== null && !reassessment.trim()))}
             {button("Close", () => { setLaunchReview(null); setReassessment(null); }, launch.isPending)}
           </> : null}
         </Modal.Content>

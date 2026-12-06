@@ -9,6 +9,10 @@ export const projectTeamKey = "ramblings-paseo.project-team";
 export const missionRunKey = "ramblings-paseo.mission-run";
 export const executionAgentKey = "ramblings-paseo.execution-agent";
 export const deployedRolesKey = "ramblings-paseo.deployed-roles";
+export const deploymentNodesKey = "ramblings-paseo.deployment-nodes";
+export const deploymentErrorsKey = "ramblings-paseo.deployment-errors";
+export const pendingDeploymentKey = "ramblings-paseo.pending-deployment";
+export const deploymentAttemptKey = "ramblings-paseo.deployment-attempt";
 export const retiredExecutionKey = "ramblings-paseo.retired-execution";
 export const missionRunSchema = z.object({
   id: z.string(),
@@ -28,6 +32,17 @@ export const missionRunSchema = z.object({
   reason: z.string().optional(),
 });
 export type MissionRun = z.infer<typeof missionRunSchema>;
+export const missionExecutionsRpc = defineRpc({
+  name: "mission.executions",
+  input: z.object({ cwd: z.string() }),
+  output: z.array(z.object({
+    agent: z.object({
+      id: z.string(), workspaceId: z.string().nullable(),
+      status: z.string(), attentionReason: z.string().nullable(),
+    }),
+    run: missionRunSchema,
+  })),
+});
 export const missionPreferenceRpc = defineRpc({
   name: "mission.preference",
   input: z.object({ cwd: z.string(), enabled: z.boolean().optional() }),
@@ -175,6 +190,32 @@ export const deployPresetRpc = defineRpc({
   name: "preset.deploy",
   input: z.object({ agentId: z.string(), nodes: teamSchema, project: z.boolean(), replace: z.boolean().optional(), expectedAgentId: z.string().optional() }),
   output: z.string(),
+});
+export const teamHealthSchema = z.object({
+  rootId: z.string().nullable(),
+  partial: z.boolean(),
+  roles: z.array(z.object({
+    role: z.string(),
+    agentId: z.string().optional(),
+    status: z.enum(["Ready", "Running", "Starting", "Permission needed", "Closed", "Archived", "Missing", "Failed", "Mismatch", "Not deployed"]),
+    detail: z.string(),
+    canRecover: z.boolean(),
+  })),
+});
+export const teamHealthRpc = defineRpc({
+  name: "team.health",
+  input: z.object({ agentId: z.string() }),
+  output: teamHealthSchema,
+});
+export const recoverRoleRpc = defineRpc({
+  name: "team.recover-role",
+  input: z.object({ agentId: z.string(), rootId: z.string(), role: z.string() }),
+  output: teamHealthSchema,
+});
+export const abandonDeploymentRpc = defineRpc({
+  name: "team.abandon-deployment",
+  input: z.object({ agentId: z.string(), rootId: z.string() }),
+  output: z.boolean(),
 });
 export const activatePresetRpc = defineRpc({
   name: "preset.activate",

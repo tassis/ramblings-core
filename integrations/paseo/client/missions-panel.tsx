@@ -4,15 +4,15 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import type { MissionRun } from "../shared/contract";
 import { orderedMissions, type MissionWork } from "../shared/mission-state";
 
-export function MissionList({ works, run, boundWork, theme, onSelect }: {
+export function MissionList({ works, runs, boundWork, theme, onSelect }: {
   works: MissionWork[];
-  run?: MissionRun;
+  runs: MissionRun[];
   boundWork: unknown;
   theme: PluginTheme;
   onSelect: (id: string) => void;
 }) {
   const [filter, setFilter] = useState("All");
-  const entries = orderedMissions(works, run);
+  const entries = orderedMissions(works, runs);
   const next = entries.find(entry => entry.status === "Ready");
   const visible = entries.filter(({ status }) => filter === "All" ||
     (filter === "Active" && ["Running", "Ready", "Paused", "Blocked", "Cancellation pending", "Waiting for permission", "Permission denied", "Runtime failure", "Waiting for user verification", "User verification failed"].includes(status)) ||
@@ -45,7 +45,7 @@ export function MissionList({ works, run, boundWork, theme, onSelect }: {
           </View>
           <Text style={muted}>{settled}/{total} tasks settled</Text>
         </> : null}
-        <Text style={muted}>{run?.workId === work.id ? "Orchestrator" : boundWork === work.id ? "Bound to current agent" : "Unassigned"}</Text>
+        <Text style={muted}>{runs.some(run => run.workId === work.id) ? "Orchestrator" : boundWork === work.id ? "Bound to current agent" : "Unassigned"}</Text>
       </Pressable>;
     })}
     {!visible.length ? <Text style={muted}>No missions in this view.</Text> : null}

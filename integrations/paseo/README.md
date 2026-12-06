@@ -274,18 +274,29 @@ Deploy is optional and creates the team in an independent
 Implementation workspace without sending prompts. **Deploy new team**
 creates a fresh workspace after the old Mission is paused (or settled) and
 its team is quiescent. All new roles are created without prompts before
-the old Orchestrator is retired and the Conductor link is updated. Failed
+the Conductor link is updated. An unfinished Mission retains its original
+Orchestrator and team for resume; a completed or archived execution may be retired. Failed
 role creation leaves the previous link intact; a retry reuses staged
-native creation IDs. The old Orchestrator is retired from Ramblings execution and the
-Core Work Item remains intact; the previous workspace and sessions are retained.
+native creation IDs. The Core Work Item, previous workspace and sessions are retained.
+**Team health** checks the saved explicit deployment roster against native
+session snapshots (identity, parent/workspace, model, mode, policy and readiness).
+Partial deployments preserve successful sessions and expose per-role recovery;
+an archived worker is recreated only through an explicit recovery action or
+ordinary authorized delegation. Closed matching workers can be reopened.
+Missing optional on-demand roles are shown as not deployed. Abandoning a
+partial attempt retains its native sessions and history.
 Start explicitly to resume from that evidence.
 Archived links are not reused. The Orchestrator can assign work to an idle deployed
 collaborator; Conductor advisory requests create native children in its own
 discussion workspace as needed. The Conductor panel shows the linked
 execution status and supports pause, cancel, recovery and resume. You can also
 open the child directly in Paseo and discuss or steer its work. A new Mission
-requires explicit confirmation and start; reusing an existing linked child
-uses the ordinary resume control.
+requires explicit confirmation and start. Switch to another Mission after the
+previous execution and its descendants are idle with empty queues, no pending
+permissions or background work. The Work panel's Current Mission header stays
+visible independently of the Work Item being viewed. Select a historical
+Mission and start explicitly to resume its original execution session using
+the latest confirmed Work Item; no cancellation or archive is required.
 
 Bind an active Work Item with a confirmed Mission to an Orchestrator agent,
 then choose **Start / resume Mission** in its Ramblings Work panel.

@@ -43,10 +43,10 @@ export function missionStatus(work: MissionWork, run?: MissionRun) {
   return "Draft";
 }
 
-export function orderedMissions(works: MissionWork[], run?: MissionRun) {
+export function orderedMissions(works: MissionWork[], run?: MissionRun | MissionRun[]) {
   const priority = (status: string) => ["Running", "Cancellation pending"].includes(status) ? 0 :
     ["Completed", "Archived", "Cancelled"].includes(status) ? 2 : 1;
-  return works.map(work => ({ work, status: missionStatus(work, run) }))
+  return works.map(work => ({ work, status: missionStatus(work, Array.isArray(run) ? run.find(candidate => candidate.workId === work.id) : run) }))
     .sort((a, b) => priority(a.status) - priority(b.status) ||
       (Date.parse(b.work.created_at ?? "") || 0) - (Date.parse(a.work.created_at ?? "") || 0));
 }

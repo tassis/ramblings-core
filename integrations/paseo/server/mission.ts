@@ -2,14 +2,15 @@ import { randomUUID } from "node:crypto";
 import { defineAgentTool, type PluginServerContext, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "./paseo-types";
-import { missionConfirmRpc, missionControlRpc, missionHandoffRpc, deployPresetRpc, activatePresetRpc, deployedRolesKey, retiredExecutionKey, executionAgentKey, missionRunKey, missionRunSchema, roleKey, roleConfigKey, projectTeamKey, nodeSchema, workBindRpc, workLifecycleRpc, workKey, workSchema, type MissionRun } from "../shared/contract";
+import { missionConfirmRpc, missionControlRpc, missionExecutionsRpc, missionHandoffRpc, deployPresetRpc, activatePresetRpc, deployedRolesKey, deploymentNodesKey, deploymentErrorsKey, pendingDeploymentKey, deploymentAttemptKey, teamHealthRpc, recoverRoleRpc, abandonDeploymentRpc, retiredExecutionKey, executionAgentKey, missionRunKey, missionRunSchema, roleKey, roleConfigKey, projectTeamKey, nodeSchema, workBindRpc, workLifecycleRpc, workKey, workSchema, type MissionRun } from "../shared/contract";
 import { core, showWork, roleNode, readProjectTeam, readTeam, missionPreference, projectIdentity } from "./core";
 import { missionPreferenceRpc } from "../shared/contract";
 import { draftEditRpc } from "../shared/contract";
 import { draftWork } from "./drafting";
 import { checkPrimaryPolicy, checkWorkerPolicy } from "./permissions";
 import { hasBlockedRemainingTasks, missionStartBlocker, waitingForManualChecks } from "../shared/mission-state";
-import { beginTeamStop, endTeamStop, stopNativeTeam, teamKey, teamSerial, teamStopping } from "./team-stop";
+import { assertStoppedTeam, beginTeamStop, endTeamStop, projectExecutions, projectExecutionSerial, stopNativeTeam, teamKey, teamSerial, teamStopping } from "./team-stop";
+import { deploymentNodes, inspectTeam, recoverRole, resolveHealthRoot, roleHealth } from "./team-health";
 
 function validateModel(agent: PaseoAgent) {
   const saved = agent.metadata?.[roleConfigKey];
@@ -47,6 +48,81 @@ export function registerMissionExecution(server: PluginServerContext) {
   const locks = new Map<string, Promise<unknown>>();
   const runtimeId = randomUUID();
   let stopped = false;
+  server.handle(teamHealthRpc, async ({ agentId }, { paseo }) => {
+    const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!agent) throw new Error("Agent unavailable");
+    const root = await resolveHealthRoot(agent, paseo);
+    if (root) {
+      if (agent.metadata?.[pendingDeploymentKey] === root.id && !deploymentNodes(root))
+        throw new Error("Partial deployment manifest is missing; abandon the attempt and deploy again");
+      return inspectTeam(root, paseo, agent.metadata?.[roleKey] === "conductor" ? agent.id : undefined);
+    }
+    const nodes = agent.metadata?.[projectTeamKey] ? readProjectTeam(agent.cwd).nodes : readTeam();
+    return { rootId: null, partial: false, roles: nodes.filter(node => node.role !== "conductor" && node.provider && node.model).map(node => ({
+      role: node.role, status: "Not deployed" as const, detail: "Created only when explicitly deployed or assigned", canRecover: false,
+    })) };
+  });
+  server.handle(abandonDeploymentRpc, async ({ agentId, rootId }, { paseo }) =>
+    projectStart(agentId, paseo, () => serial(agentId, async () => {
+      const handle = paseo.agents.ref(agentId);
+      const agent = (await handle.refresh())?.agent;
+      if (!agent || agent.archivedAt || agent.metadata?.[roleKey] !== "conductor" || agent.metadata?.[pendingDeploymentKey] !== rootId)
+        throw new Error("Partial deployment changed; refresh and review");
+      await assertProjectAvailable(agent, undefined, paseo);
+      await handle.setMetadata({ [pendingDeploymentKey]: null, [deploymentAttemptKey]: randomUUID() });
+      return true;
+    })),
+  );
+  server.handle(recoverRoleRpc, async ({ agentId, rootId, role }, { paseo }) =>
+    projectStart(agentId, paseo, () => serial(agentId, async () => {
+      const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+      if (!agent || agent.archivedAt) throw new Error("Agent unavailable");
+      const root = await resolveHealthRoot(agent, paseo);
+      if (!root || root.id !== rootId || root.archivedAt) throw new Error("Implementation team changed; refresh and review");
+      return teamSerial(teamKey(root), async () => {
+        const current = (await paseo.agents.ref(root.id).refresh())?.agent;
+        if (!current || current.archivedAt || current.metadata?.[retiredExecutionKey]) throw new Error("Implementation team unavailable");
+        await assertProjectAvailable(agent, current.id, paseo);
+        await assertStoppedTeam(current, paseo);
+        const manifest = deploymentNodes(current);
+        if (agent.metadata?.[pendingDeploymentKey] === root.id && !manifest)
+          throw new Error("Partial deployment manifest is missing; abandon the attempt and deploy again");
+        const configured = current.metadata?.[projectTeamKey] ? readProjectTeam(current.cwd).nodes : readTeam();
+        const node = roleNode(role, manifest ?? configured);
+        if (role === "conductor") throw new Error("Select an implementation role");
+        const before = await inspectTeam(current, paseo);
+        const entry = before.roles.find(entry => entry.role === role);
+        if (!entry) throw new Error("Role not part of this deployment");
+        if (entry.canRecover) await recoverRole(current, node, paseo);
+        else if (entry.status !== "Ready") throw new Error(`${role}: ${entry.detail}`);
+        const refreshed = (await paseo.agents.ref(root.id).refresh())?.agent;
+        if (!refreshed) throw new Error("Implementation team unavailable");
+        const health = await inspectTeam(refreshed, paseo, agent.metadata?.[roleKey] === "conductor" ? agent.id : undefined);
+        if (!health.partial && agent.metadata?.[pendingDeploymentKey] === root.id) {
+          const previousId = agent.metadata?.[executionAgentKey];
+          if (typeof previousId === "string" && previousId !== root.id) {
+            const previousHandle = paseo.agents.ref(previousId);
+            const previous = (await previousHandle.refresh())?.agent;
+            if (previous && !previous.archivedAt && previous.cwd === agent.cwd &&
+                previous.labels?.["paseo.parent-agent-id"] === agent.id && previous.metadata?.[roleKey] === "orchestrator") {
+              await assertStoppedTeam(previous, paseo);
+              const run = runOf(previous);
+              if (!run || ["completed", "archived"].includes(showWork(previous.cwd, run.workId).status))
+                await previousHandle.setMetadata({ [retiredExecutionKey]: true });
+            }
+          }
+          await paseo.agents.ref(agent.id).setMetadata({ [executionAgentKey]: root.id, [pendingDeploymentKey]: null });
+        }
+        return health;
+      });
+    })),
+  );
+  server.handle(missionExecutionsRpc, async ({ cwd }, { paseo }) =>
+    (await projectExecutions(cwd, paseo)).filter(agent => !agent.archivedAt && !agent.metadata?.[retiredExecutionKey]).map(agent => ({
+      agent: { id: agent.id, workspaceId: agent.workspaceId ?? null, status: agent.status, attentionReason: agent.attentionReason ?? null },
+      run: runOf(agent)!,
+    })),
+  );
   server.handle(missionPreferenceRpc, async ({ cwd, enabled }, { paseo }) => {
     const value = missionPreference(cwd, enabled);
     if (enabled !== false) return value;
@@ -81,24 +157,17 @@ export function registerMissionExecution(server: PluginServerContext) {
   async function projectStart<T>(agentId: string, paseo: PaseoApi, operation: () => Promise<T>) {
     const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
     if (!agent) throw new Error("Agent is unavailable");
-    const projectId = projectIdentity(agent.cwd).id;
-    return serial(`project:${projectId}`, operation);
+    return projectExecutionSerial(agent.cwd, operation);
   }
 
   async function assertProjectAvailable(agent: PaseoAgent, executionId: string | undefined, paseo: PaseoApi) {
-    const projectId = projectIdentity(agent.cwd).id;
-    let cursor: string | undefined;
-    do {
-      const page = await paseo.agents.list({ page: { limit: 100, cursor } });
-      for (const { agent: other } of page.entries) {
-        if (other.id === executionId || other.archivedAt || other.metadata?.[roleKey] !== "orchestrator") continue;
-        const run = runOf(other);
-        if (!run || !(run.status === "running" || run.cleanupPending || other.status === "running")) continue;
-        if (projectIdentity(other.cwd).id === projectId)
-          throw new Error("Another Mission is executing in this project; wait until it stops");
-      }
-      cursor = page.pageInfo.nextCursor ?? undefined;
-    } while (cursor);
+    for (const other of await projectExecutions(agent.cwd, paseo, true)) {
+      if (other.id === executionId) continue;
+      const run = runOf(other);
+      if (!other.archivedAt && (run?.status === "running" || run?.cleanupPending || other.status === "running"))
+        throw new Error(`Another Mission is executing in this project (${other.title || other.id}); wait until it stops and resolve cleanup`);
+      await assertStoppedTeam(other, paseo);
+    }
   }
 
   async function dispatch(agent: PaseoAgentHandle, run: MissionRun, reassessment?: string) {
@@ -205,6 +274,7 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (agent.metadata?.[retiredExecutionKey]) throw new Error("This execution was replaced; use the current Orchestrator");
       if (previous?.status === "running") throw new Error("Mission already running");
       if (previous?.cleanupPending) throw new Error("Retry pending continuation cleanup first");
+      if (previous && previous.workId !== workId) throw new Error("Start a separate execution for another Mission; retain this session");
       await checkPrimaryPolicy(validateModel(agent), agent.cwd, paseo);
       if (agent.status !== "idle" || agent.pendingPermissions.length) throw new Error("Wait until the agent is idle");
       if (!workId || agent.metadata?.[workKey] !== workId) throw new Error("Bind the Mission Work Item first");
@@ -220,6 +290,12 @@ export function registerMissionExecution(server: PluginServerContext) {
       const queue = await handle.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
       await assertProjectAvailable(agent, agentId, paseo);
+      for (const existing of await projectExecutions(agent.cwd, paseo)) {
+        if (existing.id !== agentId && !existing.archivedAt && !existing.metadata?.[retiredExecutionKey] &&
+            runOf(existing)?.workId === workId)
+          throw new Error("Resume the original Mission execution instead of creating another run");
+      }
+      await assertStoppedTeam(agent, paseo);
       return dispatch(handle, { id: randomUUID(), runtimeId, workId, status: "running", revision: work.revision, confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0 }, action === "reassess" ? reassessment : undefined);
     });
     return starting ? projectStart(agentId, paseo, control) : control();
@@ -242,13 +318,14 @@ export function registerMissionExecution(server: PluginServerContext) {
     }),
   );
   server.handle(deployPresetRpc, async ({ agentId, nodes, project, replace, expectedAgentId }, { paseo }) =>
-    serial(agentId, async () => {
+    projectStart(agentId, paseo, () => serial(agentId, async () => {
       const parent = paseo.agents.ref(agentId);
       const agent = (await parent.refresh())?.agent;
       if (!agent || agent.archivedAt || agent.metadata?.[roleKey] !== "conductor" || agent.status !== "idle" || agent.pendingPermissions.length)
         throw new Error("Deploy from an idle Conductor");
       const queue = await parent.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
+      await assertProjectAvailable(agent, undefined, paseo);
       const selected = project ? readProjectTeam(agent.cwd) : undefined;
       const team = selected?.overridden ? selected : undefined;
       const configured = team?.nodes ?? readTeam();
@@ -260,6 +337,10 @@ export function registerMissionExecution(server: PluginServerContext) {
       }
       const scope = team?.id ?? null;
       const linked = agent.metadata?.[executionAgentKey];
+      const pending = agent.metadata?.[pendingDeploymentKey];
+      const attempt = agent.metadata?.[deploymentAttemptKey];
+      const attemptSuffix = typeof attempt === "string" ? `:${attempt}` : "";
+      if (typeof pending === "string") throw new Error("Recover the existing partial deployment before deploying another team");
       if (replace && (typeof linked !== "string" || linked !== expectedAgentId))
         throw new Error("Linked execution changed; refresh the panel");
       let existing = typeof linked === "string" ? (await paseo.agents.ref(linked).refresh())?.agent : undefined;
@@ -296,7 +377,8 @@ export function registerMissionExecution(server: PluginServerContext) {
             } while (cursor);
           };
           await checkIdle(old.id);
-          if (retire) await handle.setMetadata({ [retiredExecutionKey]: true });
+          if (retire && (!oldRun || ["completed", "archived"].includes(showWork(current.cwd, oldRun.workId).status)))
+            await handle.setMetadata({ [retiredExecutionKey]: true });
         });
       };
       if (replaced) await checkReplacement(replaced, false);
@@ -319,50 +401,66 @@ export function registerMissionExecution(server: PluginServerContext) {
           source: { kind: "directory", path: agent.cwd },
           callerAgentId: agentId,
           title: "Implementation — Team",
-          idempotencyKey: `ramblings-deploy:${agentId}:${typeof linked === "string" ? linked : "initial"}`,
+          idempotencyKey: `ramblings-deploy:${agentId}:${typeof linked === "string" ? linked : "initial"}${attemptSuffix}`,
         });
-      const orchestrator = existing && !existing.archivedAt ? paseo.agents.ref(existing.id) : await workspace.agents.create({
-        parent, title: "Orchestrator — Team",
-        idempotencyKey: `ramblings-deploy:${agentId}:${typeof linked === "string" ? linked : "initial"}:orchestrator`,
-        config: { provider: `${lead.provider}/${lead.model}`, ...(lead.modeId ? { modeId: lead.modeId } : {}) },
-        metadata: { [roleKey]: lead.role, [roleConfigKey]: lead, ...(team ? { [projectTeamKey]: team.id } : {}) },
-      });
-      const staged = (await orchestrator.refresh())?.agent;
-      if (!staged || staged.archivedAt || staged.status !== "idle" || staged.pendingPermissions.length ||
-          JSON.stringify(staged.metadata?.[roleConfigKey]) !== JSON.stringify(lead))
-        throw new Error("The staged Orchestrator is unavailable or uses a different preset");
-      const saved = z.record(z.string(), z.string()).safeParse(staged.metadata?.[deployedRolesKey]).data ?? {};
-      for (const node of collaborators) {
-        const current = saved[node.role] ? (await paseo.agents.ref(saved[node.role]).refresh())?.agent : undefined;
-        if (current && !current.archivedAt) {
-          if (JSON.stringify(current.metadata?.[roleConfigKey]) !== JSON.stringify(node))
-            throw new Error(`Existing ${node.role} uses a different preset; archive it before redeploying`);
-          continue;
-        }
-        const child = await workspace.agents.create({
-          parent: orchestrator, title: node.role,
-          idempotencyKey: `ramblings-deploy:${orchestrator.id}:${node.role}:${saved[node.role] ?? "initial"}`,
-          config: { provider: `${node.provider}/${node.model}`, ...(node.modeId ? { modeId: node.modeId } : {}) },
-          metadata: { [roleKey]: node.role, [roleConfigKey]: node, ...(team ? { [projectTeamKey]: team.id } : {}) },
+      let orchestrator: PaseoAgentHandle;
+      try {
+        orchestrator = existing && !existing.archivedAt ? paseo.agents.ref(existing.id) : await workspace.agents.create({
+          parent, title: "Orchestrator — Team",
+          idempotencyKey: `ramblings-deploy:${agentId}:${typeof linked === "string" ? linked : "initial"}${attemptSuffix}:orchestrator`,
+          config: { provider: `${lead.provider}/${lead.model}`, ...(lead.modeId ? { modeId: lead.modeId } : {}) },
+          metadata: { [roleKey]: lead.role, [roleConfigKey]: lead, [deploymentNodesKey]: [lead, ...collaborators], ...(team ? { [projectTeamKey]: team.id } : {}) },
         });
-        saved[node.role] = child.id;
-        await orchestrator.setMetadata({ [deployedRolesKey]: saved });
+      } catch (error) {
+        throw new Error(`Orchestrator: ${String(error)}`);
       }
+      const staged = (await orchestrator.refresh())?.agent;
+      await orchestrator.setMetadata({ [deploymentNodesKey]: [lead, ...collaborators] });
+      await parent.setMetadata({ [pendingDeploymentKey]: orchestrator.id });
+      if (!staged) throw new Error("Orchestrator: staged native session is unavailable");
+      if (staged.cwd !== agent.cwd || (workspace.id && staged.workspaceId !== workspace.id) || (staged.metadata?.[projectTeamKey] ?? null) !== scope)
+        throw new Error("Orchestrator: staged project or role scope differs from deployment");
+      const leadHealth = await roleHealth(staged, lead, orchestrator.id, true, paseo, agentId);
+      if (leadHealth.status !== "Ready") throw new Error(`Orchestrator: ${leadHealth.detail}`);
+      const saved = z.record(z.string(), z.string()).safeParse(staged.metadata?.[deployedRolesKey]).data ?? {};
+      const errors: Record<string, string> = {};
+      for (const node of collaborators) {
+        try {
+          if (!saved[node.role]) {
+            const child = await workspace.agents.create({
+              parent: orchestrator, title: node.role,
+              idempotencyKey: `ramblings-deploy:${orchestrator.id}:${node.role}:initial`,
+              config: { provider: `${node.provider}/${node.model}`, ...(node.modeId ? { modeId: node.modeId } : {}) },
+              metadata: { [roleKey]: node.role, [roleConfigKey]: node, ...(team ? { [projectTeamKey]: team.id } : {}) },
+            });
+            saved[node.role] = child.id;
+            await orchestrator.setMetadata({ [deployedRolesKey]: saved });
+          }
+        } catch (error) {
+          errors[node.role] = String(error);
+        }
+      }
+      await orchestrator.setMetadata({ [deploymentErrorsKey]: errors });
+      const verified = (await orchestrator.refresh())?.agent;
+      if (!verified) throw new Error("Orchestrator: native session unavailable after deployment");
+      const health = await inspectTeam(verified, paseo, agentId);
+      if (health.partial) throw new Error(`Partial deployment: ${health.roles.filter(role => role.status !== "Ready").map(role => `${role.role}: ${role.detail}`).join("; ")}`);
       if (replaced) await checkReplacement(replaced, true);
-      await parent.setMetadata({ [executionAgentKey]: orchestrator.id });
+      await parent.setMetadata({ [executionAgentKey]: orchestrator.id, [pendingDeploymentKey]: null });
       return orchestrator.id;
-    }),
+    })),
   );
 
   server.handle(missionHandoffRpc, async ({ agentId, workId, revision, reassessment }, { paseo }) =>
     projectStart(agentId, paseo, () => serial(agentId, async () => {
       const parent = paseo.agents.ref(agentId);
       const agent = (await parent.refresh())?.agent;
-      if (!agent || agent.archivedAt || agent.metadata?.[roleKey] !== "conductor" ||
-          agent.metadata?.[workKey] !== workId)
-        throw new Error("Bind the Work Item to a Conductor first");
-      if (agent.status !== "idle" || agent.pendingPermissions.length)
-        throw new Error("Wait until the Conductor is idle");
+      const role = agent?.metadata?.[roleKey];
+      if (!agent || agent.archivedAt || !["conductor", "orchestrator"].includes(String(role)) ||
+          (role === "conductor" && agent.metadata?.[workKey] !== workId))
+        throw new Error("Bind the Work Item to a Conductor or select an Orchestrator");
+      if ((role === "conductor" ? agent.status !== "idle" : !["idle", "closed", "error"].includes(agent.status)) || agent.pendingPermissions.length)
+        throw new Error("Wait until the current agent is idle");
       const queue = await parent.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
       const work = showWork(agent.cwd, workId);
@@ -370,29 +468,40 @@ export function registerMissionExecution(server: PluginServerContext) {
         throw new Error("No blocked task to reassess");
       if (work.revision !== revision || missionStartBlocker(work, !!reassessment))
         throw new Error("Review the current confirmed Mission before starting execution");
-      const linked = agent.metadata?.[executionAgentKey];
-      let existing = typeof linked === "string" ? (await paseo.agents.ref(linked).refresh())?.agent : undefined;
-      if (existing?.archivedAt || existing?.metadata?.[retiredExecutionKey]) existing = undefined;
+      const parentId = agent.labels?.["paseo.parent-agent-id"];
+      const owner = role === "conductor" ? agent : parentId ? (await paseo.agents.ref(parentId).refresh())?.agent : undefined;
+      const conductor = owner?.metadata?.[roleKey] === "conductor" && !owner.archivedAt &&
+        projectIdentity(owner.cwd).id === projectIdentity(agent.cwd).id ? paseo.agents.ref(owner.id) : undefined;
+      const linked = (role === "conductor" ? agent : owner)?.metadata?.[executionAgentKey];
+      const linkedAgent = typeof linked === "string" ? (await paseo.agents.ref(linked).refresh())?.agent : undefined;
+      const executions = await projectExecutions(agent.cwd, paseo);
+      // Native execution metadata is authoritative, including sessions created before switching existed.
+      const safeLinked = linkedAgent && linkedAgent.metadata?.[roleKey] === "orchestrator" &&
+        projectIdentity(linkedAgent.cwd).id === projectIdentity(agent.cwd).id ? linkedAgent : undefined;
+      const candidates = [...executions, ...(safeLinked ? [safeLinked] : []), ...(role === "orchestrator" ? [agent] : [])];
+      const matching = [...new Map(candidates.filter(candidate => !candidate.archivedAt &&
+        !candidate.metadata?.[retiredExecutionKey] && runOf(candidate)?.workId === workId)
+        .map(candidate => [candidate.id, candidate])).values()];
+      if (matching.length > 1) throw new Error("Multiple execution sessions match this Mission; review the original session before resuming");
+      let existing = matching[0] ?? (safeLinked && !safeLinked.archivedAt &&
+        !safeLinked.metadata?.[retiredExecutionKey] && !runOf(safeLinked) ? safeLinked : undefined);
       if (existing?.workspaceId) {
         const workspace = await paseo.workspaces.ref(existing.workspaceId).refresh();
         if (workspace?.archivingAt) throw new Error("Wait for the implementation workspace to finish archiving");
-        if (!workspace) existing = undefined;
+        if (!workspace) throw new Error("The associated implementation workspace is unavailable; reopen it before resuming");
       }
-      if (existing && typeof linked === "string") {
-        if (existing && !existing.archivedAt) {
-          if (existing.metadata?.[workKey] === workId && runOf(existing)) return linked;
-          const run = runOf(existing);
-          const previousClosed = run?.status === "paused" &&
-            ["archived", "completed"].includes(showWork(existing.cwd, run.workId).status);
-          if (run?.status === "running" || (run?.status === "paused" && !previousClosed) || run?.cleanupPending)
-            throw new Error("Finish or cancel the linked execution before starting another Mission");
+      if (existing && runOf(existing)?.status === "running") {
+        if (runOf(existing)?.workId === workId && runOf(existing)?.revision === revision) {
+          await conductor?.setMetadata({ [executionAgentKey]: existing.id });
+          return existing.id;
         }
+        throw new Error("The Mission is already running; review its current execution");
       }
       const projectTeam = agent.metadata?.[projectTeamKey];
       const team = projectTeam ? readProjectTeam(agent.cwd) : undefined;
       if (team && (team.id !== projectTeam || !team.overridden))
         throw new Error("Selected project team is unavailable");
-      const node = roleNode("orchestrator", team?.nodes);
+      const node = existing && runOf(existing) ? validateModel(existing) : roleNode("orchestrator", team?.nodes);
       await checkWorkerPolicy(node, agent.cwd, paseo);
       await assertProjectAvailable(agent, existing?.id, paseo);
       const run: MissionRun = {
@@ -402,24 +511,28 @@ export function registerMissionExecution(server: PluginServerContext) {
       };
       if (existing && !existing.archivedAt) {
         const handle = paseo.agents.ref(existing.id);
-        return serial(existing.id, async () => {
-          const current = (await handle.refresh())?.agent;
+        const resume = async () => {
+          let current = (await handle.refresh())?.agent;
           const previous = current && runOf(current);
+          if (current) await assertStoppedTeam(current, paseo);
+          if (current && (current.status === "closed" || current.status === "error")) current = (await handle.reload())?.agent;
           if (!current || current.archivedAt || current.metadata?.[retiredExecutionKey] ||
               current.status !== "idle" || current.pendingPermissions.length || current.activeTurn || current.backgroundWork?.count ||
+              current.provider !== node.provider || current.model !== node.model ||
               JSON.stringify(current.metadata?.[roleConfigKey]) !== JSON.stringify(node) ||
               (node.modeId && current.currentModeId !== node.modeId) ||
-              (current.metadata?.[projectTeamKey] ?? null) !== (team?.id ?? null))
+              (!previous && (current.metadata?.[projectTeamKey] ?? null) !== (team?.id ?? null)))
             throw new Error("The deployed Orchestrator is busy or uses a different preset");
-          if (previous?.cleanupPending || previous?.status === "running" ||
-              (previous?.status === "paused" && !["archived", "completed"].includes(showWork(current.cwd, previous.workId).status)))
-            throw new Error("Finish or cancel the linked execution before starting another Mission");
+          if (previous && previous.workId !== workId)
+            throw new Error("The associated execution belongs to another Mission");
           const queue = await handle.queue.list();
           if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
           await handle.setMetadata({ [workKey]: workId });
           await dispatch(handle, run, reassessment);
-          return existing.id;
-        });
+          await conductor?.setMetadata({ [executionAgentKey]: handle.id });
+          return handle.id;
+        };
+        return existing.id === agentId ? resume() : serial(existing.id, resume);
       }
       const executionWorkspace = await paseo.workspaces.create({
         source: { kind: "directory", path: agent.cwd },
@@ -428,7 +541,7 @@ export function registerMissionExecution(server: PluginServerContext) {
         idempotencyKey: `ramblings-implementation:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}`,
       });
       const child = await executionWorkspace.agents.create({
-        parent, title: `Orchestrator — ${work.title}`,
+        ...(conductor ? { parent: conductor } : {}), title: `Orchestrator — ${work.title}`,
         idempotencyKey: `ramblings-mission:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}`,
         config: { provider: `${node.provider}/${node.model}`, ...(node.modeId ? { modeId: node.modeId } : {}) },
         metadata: {
@@ -438,7 +551,7 @@ export function registerMissionExecution(server: PluginServerContext) {
         clientMessageId: run.continuationMessageId,
         prompt: executionPrompt(workId, reassessment),
       });
-      await parent.setMetadata({ [executionAgentKey]: child.id });
+      await conductor?.setMetadata({ [executionAgentKey]: child.id });
       return child.id;
     })),
   );
@@ -459,7 +572,7 @@ export function registerMissionExecution(server: PluginServerContext) {
         const page = await paseo.agents.list({ page: { limit: 100, cursor }, filter: { includeBackground: true, includeArchived: true } });
         for (const { agent: candidate } of page.entries) {
           const run = runOf(candidate);
-          const matchesRun = run?.workId === workId && (candidate.archivedAt || run.status === "running" || run.cleanupPending);
+          const matchesRun = run?.workId === workId;
           if ((candidate.metadata?.[workKey] !== workId && !matchesRun) ||
               projectIdentity(candidate.cwd).id !== projectId) continue;
           roots.push(candidate);
@@ -470,32 +583,7 @@ export function registerMissionExecution(server: PluginServerContext) {
         if (index < roots.length)
           return teamSerial(teamKey(roots[index]), () => locked(index + 1));
         const seen = new Set<string>();
-        const assertStopped = async (candidate: PaseoAgent) => {
-          const id = candidate.id;
-          if (seen.has(id)) return;
-          seen.add(id);
-          const handle = paseo.agents.ref(id);
-          const current = (await handle.refresh())?.agent ?? (candidate.archivedAt ? candidate : undefined);
-          if (!current) throw new Error("A related agent is unavailable; refresh and retry");
-          if (!current.archivedAt) {
-            const run = runOf(current);
-            if (run?.status === "running" || run?.cleanupPending || !["idle", "closed", "error"].includes(current.status) ||
-                current.activeTurn || current.pendingPermissions.length || current.backgroundWork?.count)
-              throw new Error("Stop the Mission and resolve permissions/background work before changing its lifecycle");
-            const queue = await handle.queue.list();
-            if (queue.held || queue.items.length) throw new Error("Resolve queued work before changing its lifecycle");
-          }
-          let cursor: string | undefined;
-          do {
-            const page = await paseo.agents.list({ filter: { labels: { "paseo.parent-agent-id": id }, includeBackground: true, includeArchived: true }, page: { limit: 100, cursor } });
-            for (const { agent: child } of page.entries) {
-              if (child.labels?.["paseo.parent-agent-id"] !== id || ["conductor", "orchestrator"].includes(String(child.metadata?.[roleKey]))) continue;
-              await assertStopped(child);
-            }
-            cursor = page.pageInfo.nextCursor ?? undefined;
-          } while (cursor);
-        };
-        for (const root of roots) await assertStopped(root);
+        for (const root of roots) await assertStoppedTeam(root, paseo, seen);
         const flags = ["--revision", String(revision), "--project", agent.cwd];
         const args = action.kind === "manual"
           ? ["acceptance", "submit-manual", ...flags, "--", workId, action.criterionId, action.result, action.observation]
@@ -516,6 +604,8 @@ export function registerMissionExecution(server: PluginServerContext) {
       const run = runOf(agent);
       if (run?.status === "running" || run?.cleanupPending)
         throw new Error("Pause execution and resolve continuation cleanup first");
+      if (run && run.workId !== workId && !["completed", "archived"].includes(showWork(agent.cwd, run.workId).status))
+        throw new Error("Keep the original Mission binding; start a separate execution for another Work Item");
       if (agent.status !== "idle" || agent.pendingPermissions.length) throw new Error("Wait until the agent is idle");
       const queue = await handle.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
@@ -525,11 +615,15 @@ export function registerMissionExecution(server: PluginServerContext) {
     }),
   );
   server.handle(draftEditRpc, async ({ agentId, workId, revision, edit }, { paseo }) =>
-    serial(agentId, async () => {
+    projectStart(agentId, paseo, () => serial(agentId, async () => {
       const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
       if (!agent || agent.archivedAt || agent.metadata?.[roleKey] !== "conductor" || agent.metadata?.[workKey] !== workId)
         throw new Error("Bind the Work Item to a Conductor first");
       const apply = () => workSchema.parse(draftWork({ ...edit, id: workId, revision }, agent.cwd)).revision;
+      if (edit.operation !== "propose_mission") {
+        for (const execution of await projectExecutions(agent.cwd, paseo))
+          if (runOf(execution)?.workId === workId) await assertStoppedTeam(execution, paseo);
+      }
       const linked = agent.metadata?.[executionAgentKey];
       if (edit.operation !== "propose_mission" && typeof linked === "string" && linked !== agentId) {
         return serial(linked, async () => {
@@ -541,21 +635,24 @@ export function registerMissionExecution(server: PluginServerContext) {
         });
       }
       return apply();
-    }),
+    })),
   );
 
   server.handle(missionConfirmRpc, async ({ agentId, workId, revision }, { paseo }) =>
-    serial(agentId, async () => {
+    projectStart(agentId, paseo, () => serial(agentId, async () => {
       const handle = paseo.agents.ref(agentId);
       const agent = (await handle.refresh())?.agent;
       if (!agent || agent.archivedAt || !["orchestrator", "conductor"].includes(String(agent.metadata?.[roleKey])) ||
-          agent.metadata?.[workKey] !== workId)
+          (agent.metadata?.[roleKey] === "conductor" && agent.metadata?.[workKey] !== workId))
         throw new Error("Bind the Work Item to a Conductor or Orchestrator first");
       if (agent.status !== "idle" || agent.pendingPermissions.length || runOf(agent)?.status === "running" || runOf(agent)?.cleanupPending)
         throw new Error("Pause execution and wait until the agent is idle");
       const queue = await handle.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
       const confirm = () => workSchema.parse(core(["mission", "confirm", workId, "--revision", String(revision), "--project", agent.cwd], agent.cwd)).revision;
+      if (agent.metadata?.[roleKey] === "orchestrator") await assertStoppedTeam(agent, paseo);
+      for (const execution of await projectExecutions(agent.cwd, paseo))
+        if (execution.id !== agentId && runOf(execution)?.workId === workId) await assertStoppedTeam(execution, paseo);
       const linked = agent.metadata?.[executionAgentKey];
       if (agent.metadata?.[roleKey] === "conductor" && typeof linked === "string") {
         return serial(linked, async () => {
@@ -572,7 +669,7 @@ export function registerMissionExecution(server: PluginServerContext) {
         });
       }
       return confirm();
-    }),
+    })),
   );
 
   server.addHook("agent.close.after", async ({ agent }, { paseo }) => {

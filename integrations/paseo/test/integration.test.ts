@@ -36,6 +36,11 @@ import {
   missionConfirmRpc,
   missionHandoffRpc,
   deployPresetRpc,
+  teamHealthRpc,
+  recoverRoleRpc,
+  pendingDeploymentKey,
+  deploymentNodesKey,
+  abandonDeploymentRpc,
   deployedRolesKey,
   retiredExecutionKey,
   primaryDisabledTools,
@@ -774,7 +779,7 @@ test("Conductor handoff requires the displayed confirmed revision and creates on
   };
   const calls: any[] = [];
   const workspaceCalls: unknown[] = [];
-  const child = { id: "child", refresh: async () => ({ agent: { metadata: calls[0]?.metadata } }) };
+  const child = { id: "child", refresh: async () => ({ agent: { id: "child", cwd: project, status: "running", metadata: calls[0]?.metadata } }) };
   const context = { paseo: {
     agents: { ref: (id: string) => id === "child" ? child : parent, list: async () => ({ entries: [], pageInfo: {} }) },
     workspaces: { create: async (input: unknown) => {
@@ -824,8 +829,8 @@ test("Lifecycle actions preserve blockers, verify user observations and archive 
     [roleConfigKey]: { role: "orchestrator", provider: "opencode", model: "vendor/model", skills: [] },
   };
   const agent = { id: "lifecycle", cwd: project, provider: "opencode", model: "vendor/model", status: "idle", pendingPermissions: [], metadata };
-  const worker = { id: "worker", cwd: project, status: "running", pendingPermissions: [], metadata: { [roleKey]: "reviewer" }, labels: { "paseo.parent-agent-id": agent.id } };
-  const other = { id: "other", cwd: project, status: "running", pendingPermissions: [], metadata: { [roleKey]: "orchestrator", [workKey]: "other" } };
+  const worker = { id: "worker", cwd: project, status: "idle", pendingPermissions: [], metadata: { [roleKey]: "reviewer" }, labels: { "paseo.parent-agent-id": agent.id } };
+  const other = { id: "other", cwd: root, status: "running", pendingPermissions: [], metadata: { [roleKey]: "orchestrator", [workKey]: "other" } };
   const messages: string[] = [];
   const handles = new Map([agent, worker, other].map(snapshot => [snapshot.id, {
     refresh: async () => ({ agent: snapshot }),
@@ -853,6 +858,7 @@ test("Lifecycle actions preserve blockers, verify user observations and archive 
     await assert.rejects(control({ ...input, action: "reassess", revision: 3, reassessment: "Device connected" }, context), /Review the current/);
     await assert.rejects(control({ ...input, action: "reassess", revision: 4 }, context), /explicit description/);
     const run = await control({ ...input, action: "reassess", revision: 4, reassessment: "Device connected" }, context);
+    worker.status = "running";
     assert.match(messages[0], /Device connected/);
     assert.deepEqual(core(["checklist", "list", item.id], project), [blocked]);
     await assert.rejects(control({ ...input, action: "reassess", revision: 4, reassessment: "Retry" }, context), /already running/);
@@ -909,6 +915,7 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
   core(["mission", "propose", item.id, '{"objective":"Review","acceptance":[{"id":"A1","text":"Verified"}]}', "--revision", "1"], project);
   core(["mission", "confirm", item.id, "--revision", "2"], project);
   const handles = new Map<string, any>();
+  const queued = new Map<string, { id: string }[]>();
   const calls: any[] = [];
   const messages: string[] = [];
   function handle(id: string, workspaceId: string, metadata: Record<string, unknown>) {
@@ -916,7 +923,7 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     const result = {
       id, refresh: async () => ({ agent }),
       reload: async () => { agent.status = "idle"; return { agent }; },
-      queue: { list: async () => ({ held: false, items: [] }) },
+      queue: { list: async () => ({ held: false, items: queued.get(id) ?? [] }) },
       setMetadata: async (patch: Record<string, unknown>) => Object.assign(metadata, patch),
       send: async (message: string) => { messages.push(message); },
     };
@@ -941,8 +948,13 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
   } } };
   let workspaceCount = 0;
   const workspaceKeys = new Set<string>();
+  const listAgents = async (options?: any) => {
+    const snapshots = await Promise.all([...handles.values()].map(handle => handle.refresh()));
+    const parentId = options?.filter?.labels?.["paseo.parent-agent-id"];
+    return { entries: snapshots.filter(({ agent }) => !parentId || agent.labels?.["paseo.parent-agent-id"] === parentId), pageInfo: {} };
+  };
   const context = { paseo: {
-    agents: { ref: (id: string) => handles.get(id), list: async () => ({ entries: [] as { agent: any }[], pageInfo: {} }) },
+    agents: { ref: (id: string) => handles.get(id), list: listAgents },
     workspaces: { create: async (input: any) => { if (!workspaceKeys.has(input.idempotencyKey)) workspaceCount++; workspaceKeys.add(input.idempotencyKey); return workspace; }, ref: () => workspace },
   } };
   const handlers = new Map<unknown, (input: any, context: any) => Promise<string>>();
@@ -953,6 +965,9 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
   try {
     const deploy = handlers.get(deployPresetRpc)!;
     const handoff = handlers.get(missionHandoffRpc)!;
+    const health = handlers.get(teamHealthRpc)!;
+    const recover = handlers.get(recoverRoleRpc)!;
+    const abandon = handlers.get(abandonDeploymentRpc)!;
     const blockedNodes = nodes.map(node => node.role === "librarian" ? { ...node, permissionPolicy: "isolated-read-only" as const } : node);
     saveProjectTeam(project, blockedNodes);
     await assert.rejects(deploy({ agentId: "conductor", nodes: readProjectTeam(project).nodes, project: true }, context), /dedicated custom provider/);
@@ -963,6 +978,7 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     assert.equal(await deploy({ agentId: "conductor", nodes, project: true }, context), "child-1");
     assert.equal(workspaceCount, 1);
     assert.equal(calls.length, 2);
+    assert.equal((await health({ agentId: "conductor" }, context) as any).partial, false);
     assert.equal(calls[0].parent, parent);
     assert.equal(calls[1].parent.id, "child-1");
     assert.equal(calls[1].config.modeId, "plan");
@@ -990,8 +1006,8 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     assert.equal(mismatched.isError, true);
     worker.model = nodes[1].model;
     assert.equal(messages.length, 2);
-    context.paseo.agents.list = async () => ({ entries: [], pageInfo: {} });
-    await assert.rejects(deploy({ agentId: "conductor", nodes, project: true, replace: true, expectedAgentId: "child-1" }, context), /Pause the Mission/);
+    context.paseo.agents.list = listAgents;
+    await assert.rejects(deploy({ agentId: "conductor", nodes, project: true, replace: true, expectedAgentId: "child-1" }, context), /Another Mission/);
     const old = handles.get("child-1");
     const oldAgent = (await old.refresh()).agent;
     await old.setMetadata({ [missionRunKey]: { ...oldAgent.metadata[missionRunKey], status: "paused", cleanupPending: false } });
@@ -999,36 +1015,126 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     await assert.rejects(deploy({ agentId: "conductor", nodes, project: true, replace: true, expectedAgentId: "child-1" }, context), /Simulated collaborator/);
     assert.equal(oldAgent.metadata[retiredExecutionKey], undefined);
     assert.equal((await parent.refresh()).agent.metadata[executionAgentKey], "child-1");
+    const partial = await health({ agentId: "conductor" }, context) as any;
+    assert.equal(partial.rootId, "child-3");
+    assert.equal(partial.partial, true);
+    assert.deepEqual(partial.roles.map((role: any) => [role.role, role.status]), [["orchestrator", "Ready"], ["librarian", "Failed"]]);
+    assert.equal((await parent.refresh()).agent.metadata[pendingDeploymentKey], "child-3");
+    const partialRoot = (await handles.get("child-3").refresh()).agent;
+    const manifest = partialRoot.metadata[deploymentNodesKey];
+    delete partialRoot.metadata[deploymentNodesKey];
+    await assert.rejects(health({ agentId: "conductor" }, context), /manifest is missing/);
+    await assert.rejects(recover({ agentId: "conductor", rootId: "child-3", role: "orchestrator" }, context), /manifest is missing/);
+    partialRoot.metadata[deploymentNodesKey] = manifest;
     failCollaboratorCreation = false;
-    assert.equal(await deploy({ agentId: "conductor", nodes, project: true, replace: true, expectedAgentId: "child-1" }, context), "child-3");
-    assert.equal(oldAgent.metadata[retiredExecutionKey], true);
+    assert.equal((await recover({ agentId: "conductor", rootId: "child-3", role: "librarian" }, context) as any).partial, false);
+    assert.equal((await parent.refresh()).agent.metadata[executionAgentKey], "child-3");
+    assert.equal((await parent.refresh()).agent.metadata[pendingDeploymentKey], null);
+    await recover({ agentId: "conductor", rootId: "child-3", role: "librarian" }, context);
+    assert.equal(calls.length, 4);
+    assert.equal(oldAgent.metadata[retiredExecutionKey], undefined);
     assert.equal(workspaceCount, 2);
     assert.equal(messages.length, 2);
-    assert.equal(await handoff({ agentId: "conductor", workId: item.id, revision: 3 }, context), "child-3");
+    assert.equal(await handoff({ agentId: "conductor", workId: item.id, revision: 3 }, context), "child-1");
     assert.equal(messages.length, 3);
-    const replacement = (await handles.get("child-3").refresh()).agent;
+    const replacement = (await handles.get("child-1").refresh()).agent;
     const next = core(["work", "create", "Next Mission"], project) as { id: string };
     core(["mission", "propose", next.id, '{"objective":"Review","acceptance":[{"id":"A1","text":"Verified"}]}', "--revision", "1"], project);
     core(["mission", "confirm", next.id, "--revision", "2"], project);
     replacement.metadata[missionRunKey] = { ...replacement.metadata[missionRunKey], status: "paused" };
     await parent.setMetadata({ [workKey]: next.id });
-    await assert.rejects(handoff({ agentId: "conductor", workId: next.id, revision: 3 }, context), /Finish or cancel/);
-    core(["work", "archive", item.id, "--revision", "3"], project);
+    const nextInput = { agentId: "conductor", workId: next.id, revision: 3 };
+    const originalRun = structuredClone(replacement.metadata[missionRunKey]);
+    const originalTeam = structuredClone(replacement.metadata[deployedRolesKey]);
+    const replacementWorker = (await handles.get("child-2").refresh()).agent;
+    const stagedWorker = (await handles.get("child-4").refresh()).agent;
+    stagedWorker.status = "running";
+    await assert.rejects(handoff(nextInput, context), /child-4.*running/);
+    stagedWorker.status = "idle";
+    replacement.metadata[missionRunKey].cleanupPending = true;
+    await assert.rejects(handoff(nextInput, context), /Another Mission/);
+    replacement.metadata[missionRunKey].cleanupPending = false;
+    replacementWorker.status = "running";
+    await assert.rejects(handoff(nextInput, context), /child-2.*running/);
+    replacementWorker.status = "idle";
+    replacementWorker.pendingPermissions = [{ id: "permission" }];
+    await assert.rejects(handoff(nextInput, context), /pending permissions/);
+    replacementWorker.pendingPermissions = [];
+    replacementWorker.backgroundWork = { count: 1 };
+    await assert.rejects(handoff(nextInput, context), /background work/);
+    replacementWorker.backgroundWork = { count: 0 };
+    queued.set("child-2", [{ id: "queued" }]);
+    await assert.rejects(handoff(nextInput, context), /queued work/);
+    queued.delete("child-2");
+    core(["acceptance", "request-manual", item.id, "A1", '{"reason":"Await user","steps":"Inspect fixture","expected":"Ready","prior_evidence":"Fixture"}', "--revision", "3"], project);
+    const originalWork = core(["work", "show", item.id], project);
+    const competing = core(["work", "create", "Competing Mission"], project) as { id: string };
+    core(["mission", "propose", competing.id, '{"objective":"Compete","acceptance":[{"id":"A1","text":"Verified"}]}', "--revision", "1"], project);
+    core(["mission", "confirm", competing.id, "--revision", "2"], project);
+    const starts = await Promise.allSettled([handoff(nextInput, context), handoff(nextInput, context),
+      handoff({ agentId: "child-1", workId: competing.id, revision: 3 }, context)]);
+    assert.deepEqual(starts.slice(0, 2), [{ status: "fulfilled", value: "child-5" }, { status: "fulfilled", value: "child-5" }]);
+    assert.equal(starts[2].status, "rejected");
+    assert.match(String((starts[2] as PromiseRejectedResult).reason), /Another Mission/);
+    assert.equal(replacement.metadata[workKey], item.id);
+    assert.deepEqual(replacement.metadata[missionRunKey], { ...originalRun, cleanupPending: false });
+    assert.deepEqual(replacement.metadata[deployedRolesKey], originalTeam);
+    assert.deepEqual(core(["work", "show", item.id], project), originalWork);
+    assert.equal(calls.length, 5);
+    const nextAgent = (await handles.get("child-5").refresh()).agent;
+    const nextRun = structuredClone(nextAgent.metadata[missionRunKey]);
     await parent.setMetadata({ [workKey]: item.id });
     await assert.rejects(handoff({ agentId: "conductor", workId: item.id, revision: 4 }, context), /confirmed Mission/);
-    await parent.setMetadata({ [workKey]: next.id });
-    replacement.metadata[missionRunKey].cleanupPending = true;
-    await assert.rejects(handoff({ agentId: "conductor", workId: next.id, revision: 3 }, context), /Finish or cancel/);
-    replacement.metadata[missionRunKey].cleanupPending = false;
-    assert.equal(await handoff({ agentId: "conductor", workId: next.id, revision: 3 }, context), "child-3");
-    assert.equal(replacement.metadata[workKey], next.id);
-    assert.equal(replacement.metadata[missionRunKey].workId, next.id);
-    assert.equal(calls.length, 4);
-    assert.equal(messages.length, 4);
-    replacement.archivedAt = "archived";
-    assert.equal(await deploy({ agentId: "conductor", nodes, project: true }, context), "child-5");
+    nextAgent.metadata[missionRunKey] = { ...nextRun, status: "paused" };
+    core(["acceptance", "submit-manual", item.id, "A1", "passed", "Fixture observed", "--revision", "4"], project);
+    await assert.rejects(handoff({ agentId: "conductor", workId: item.id, revision: 4 }, context), /confirmed Mission/);
+    core(["mission", "propose", item.id, '{"objective":"Review updated goal","acceptance":[{"id":"A1","text":"Reverified"}]}', "--revision", "5"], project);
+    await assert.rejects(handoff({ agentId: "conductor", workId: item.id, revision: 6 }, context), /confirmed Mission/);
+    core(["mission", "confirm", item.id, "--revision", "6"], project);
+    assert.equal(await handoff({ agentId: "conductor", workId: item.id, revision: 7 }, context), "child-1");
+    assert.equal(replacement.metadata[missionRunKey].revision, 7);
+    assert.equal(replacement.metadata[missionRunKey].confirmedRevisions, 2);
+    assert.deepEqual(replacement.metadata[deployedRolesKey], originalTeam);
+    assert.equal(nextAgent.metadata[workKey], next.id);
+    assert.equal((await parent.refresh()).agent.metadata[executionAgentKey], "child-1");
+    const staged = (await handles.get("child-3").refresh()).agent;
+    const stagedDenied = await tool.execute({ role: "librarian", title: "Forbidden overlap", assignment: "Review fixture" },
+      { ...context, agent: { id: staged.id } } as unknown as Parameters<typeof tool.execute>[1]);
+    assert.match(stagedDenied.text!, /Another Mission/);
+    replacement.metadata[missionRunKey].status = "paused";
+    replacement.status = "closed";
+    assert.equal(await handoff({ agentId: "child-1", workId: item.id, revision: 7 }, context), "child-1");
+    assert.equal(replacement.status, "idle");
     assert.equal(workspaceCount, 3);
-    assert.equal(messages.length, 4);
+    assert.equal(messages.length, 5);
+    replacement.metadata[missionRunKey].status = "paused";
+    const stagedHealth = await health({ agentId: "child-3" }, context) as any;
+    assert.equal(stagedHealth.partial, false);
+    stagedWorker.status = "closed";
+    assert.equal((await health({ agentId: "child-3" }, context) as any).roles.find((r: any) => r.role === "librarian").status, "Closed");
+    assert.equal((await recover({ agentId: "child-3", rootId: "child-3", role: "librarian" }, context) as any).partial, false);
+    assert.equal(stagedWorker.status, "idle");
+    assert.equal(calls.length, 5);
+    stagedWorker.model = "vendor/wrong";
+    assert.equal((await health({ agentId: "child-3" }, context) as any).roles.find((r: any) => r.role === "librarian").status, "Mismatch");
+    stagedWorker.model = nodes[1].model;
+    stagedWorker.archivedAt = "archived";
+    assert.equal((await health({ agentId: "child-3" }, context) as any).roles.find((r: any) => r.role === "librarian").status, "Archived");
+    assert.equal((await recover({ agentId: "child-3", rootId: "child-3", role: "librarian" }, context) as any).partial, false);
+    assert.equal(calls.length, 6);
+    await recover({ agentId: "child-3", rootId: "child-3", role: "librarian" }, context);
+    assert.equal(calls.length, 6);
+    assert.equal(stagedWorker.archivedAt, "archived");
+    const recoveredWorker = (await handles.get("child-6").refresh()).agent;
+    recoveredWorker.labels["paseo.parent-agent-id"] = "foreign-parent";
+    const wrongParent = (await health({ agentId: "child-3" }, context) as any).roles.find((r: any) => r.role === "librarian");
+    assert.equal(wrongParent.status, "Mismatch");
+    assert.equal(wrongParent.canRecover, false);
+    recoveredWorker.labels["paseo.parent-agent-id"] = "child-3";
+    await parent.setMetadata({ [pendingDeploymentKey]: "unavailable-root" });
+    await assert.rejects(health({ agentId: "conductor" }, context));
+    assert.equal(await abandon({ agentId: "conductor", rootId: "unavailable-root" }, context) as any, true);
+    assert.equal((await parent.refresh()).agent.metadata[pendingDeploymentKey], null);
   } finally {
     await cleanup?.();
   }

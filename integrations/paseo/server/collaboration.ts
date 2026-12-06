@@ -4,7 +4,26 @@ import { deployedRolesKey, retiredExecutionKey, projectTeamKey, roleKey, roleCon
 import { readProjectTeam, readTeam, roleNode, showWork } from "./core";
 import { workKey } from "../shared/contract";
 import { checkPrimaryPolicy, checkWorkerPolicy, matchesNativeWorkerOptions } from "./permissions";
-import { teamKey, teamSerial, teamStopping } from "./team-stop";
+import { assertStoppedTeam, projectExecutions, projectExecutionSerial, teamKey, teamSerial, teamStopping } from "./team-stop";
+import type { PaseoAgent, PaseoApi } from "./paseo-types";
+
+async function collaborationSerial<T>(agentId: string, paseo: PaseoApi, operation: () => Promise<T>): Promise<T> {
+  const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+  const execute = () => teamSerial(teamKey({ id: agentId }), operation);
+  if (!agent || agent.metadata?.[roleKey] !== "orchestrator") return execute();
+  return projectExecutionSerial(agent.cwd, execute);
+}
+
+async function assertMissionAvailable(agent: PaseoAgent, paseo: PaseoApi) {
+  if (agent.metadata?.[roleKey] !== "orchestrator") return;
+  for (const other of await projectExecutions(agent.cwd, paseo, true)) {
+    if (other.id === agent.id) continue;
+    const run = missionRunSchema.safeParse(other.metadata?.[missionRunKey]).data;
+    if (!other.archivedAt && (run?.status === "running" || run?.cleanupPending || other.status === "running"))
+      throw new Error("Another Mission is executing in this project; resume this Mission explicitly before delegating");
+    await assertStoppedTeam(other, paseo);
+  }
+}
 
 export function createCollaborationTool(advertisedTeam: RoleNode[]) {
   return defineAgentTool({
@@ -16,7 +35,7 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
       assignment: z.string().trim().min(1),
     }),
     async execute({ role, title, assignment }, { agent, paseo }) {
-      return teamSerial(teamKey(agent), async () => {
+      return collaborationSerial(agent.id, paseo, async () => {
        try {
         const parent = paseo.agents.ref(agent.id);
         const current = (await parent.refresh())?.agent;
@@ -26,6 +45,7 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
         if (!current || current.archivedAt || (parentRole !== "orchestrator" && parentRole !== "conductor"))
           throw new Error("Select a Ramblings Conductor or Orchestrator role first");
         if (current.metadata?.[retiredExecutionKey]) throw new Error("This execution was replaced; use the current Orchestrator");
+        await assertMissionAvailable(current, paseo);
         const workId = current.metadata?.[workKey];
         if (parentRole === "orchestrator" && typeof workId === "string" && ["archived", "completed"].includes(showWork(current.cwd, workId).status))
           throw new Error("Work Item is closed");
@@ -50,7 +70,7 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
           do {
             const page = await paseo.agents.list({ filter: { labels: { "paseo.parent-agent-id": current.id } }, page: { limit: 100, cursor } });
             const candidate = page.entries.find(({ agent: child }) =>
-              !child.archivedAt && child.workspaceId === current.workspaceId && child.cwd === current.cwd &&
+              !child.archivedAt && !child.metadata?.[retiredExecutionKey] && child.workspaceId === current.workspaceId && child.cwd === current.cwd &&
               child.metadata?.[roleKey] === role &&
               JSON.stringify(child.metadata?.[roleConfigKey]) === JSON.stringify(node) &&
               (child.metadata?.[projectTeamKey] ?? null) === (projectTeam ?? null));
@@ -62,7 +82,7 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
           const handle = paseo.agents.ref(collaboratorId);
           let candidate = (await handle.refresh())?.agent;
           const matches = (candidate: typeof current) =>
-              !candidate.archivedAt && !candidate.pendingPermissions.length && !candidate.backgroundWork?.count &&
+              !candidate.archivedAt && !candidate.metadata?.[retiredExecutionKey] && !candidate.pendingPermissions.length && !candidate.backgroundWork?.count &&
               candidate.workspaceId === current.workspaceId &&
               candidate.cwd === current.cwd &&
               candidate.labels?.["paseo.parent-agent-id"] === current.id &&
@@ -114,7 +134,7 @@ export function createCollaboratorFollowupTool(advertisedTeam: RoleNode[]) {
     description: "Give a bounded follow-up to one of your idle, configured Ramblings collaborator sessions.",
     input: z.object({ agentId: z.string().min(1), assignment: z.string().trim().min(1) }),
     async execute({ agentId, assignment }, { agent, paseo }) {
-      return teamSerial(teamKey(agent), async () => {
+      return collaborationSerial(agent.id, paseo, async () => {
        try {
         const parent = (await paseo.agents.ref(agent.id).refresh())?.agent;
         if (teamStopping(teamKey(agent)) || missionRunSchema.safeParse(parent?.metadata?.[missionRunKey]).data?.status === "cancelled")
@@ -125,10 +145,11 @@ export function createCollaboratorFollowupTool(advertisedTeam: RoleNode[]) {
         const role = child?.metadata?.[roleKey];
         if (!parent || parent.archivedAt || parent.metadata?.[retiredExecutionKey] ||
           (parentRole !== "conductor" && parentRole !== "orchestrator") ||
-          !child || child.archivedAt || child.labels?.["paseo.parent-agent-id"] !== parent.id ||
+          !child || child.archivedAt || child.metadata?.[retiredExecutionKey] || child.labels?.["paseo.parent-agent-id"] !== parent.id ||
           child.workspaceId !== parent.workspaceId || child.cwd !== parent.cwd ||
           typeof role !== "string" || role === "conductor" || role === "orchestrator")
           throw new Error("Select one of your own configured collaborators");
+        await assertMissionAvailable(parent, paseo);
         if (parentRole === "conductor" && !["explorer", "librarian", "oracle"].includes(role))
           throw new Error("Conductor may only consult advisory roles");
         const workId = parent.metadata?.[workKey];

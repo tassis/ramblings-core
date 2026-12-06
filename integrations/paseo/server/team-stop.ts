@@ -1,5 +1,7 @@
 import type { PaseoApi, PaseoAgent } from "./paseo-types";
-import { roleKey } from "../shared/contract";
+import { missionRunKey, missionRunSchema, roleKey } from "../shared/contract";
+import { projectIdentity } from "./core";
+import { existsSync } from "node:fs";
 
 const locks = new Map<string, Promise<unknown>>();
 const stopping = new Set<string>();
@@ -27,6 +29,60 @@ export function teamSerial<T>(key: string, operation: () => Promise<T>): Promise
     if (locks.get(key) === next) locks.delete(key);
   }).catch(() => {});
   return next;
+}
+
+export function projectExecutionSerial<T>(cwd: string, operation: () => Promise<T>): Promise<T> {
+  return teamSerial(`project:${projectIdentity(cwd).id}`, operation);
+}
+
+export async function projectExecutions(cwd: string, paseo: PaseoApi, includeUnstarted = false) {
+  const projectId = projectIdentity(cwd).id;
+  const projects = new Map([[cwd, projectId]]);
+  const executions: PaseoAgent[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await paseo.agents.list({ filter: { includeBackground: true, includeArchived: true }, page: { limit: 100, cursor } });
+    for (const { agent } of page.entries) {
+      if (agent.metadata?.[roleKey] !== "orchestrator" ||
+          (!includeUnstarted && !missionRunSchema.safeParse(agent.metadata?.[missionRunKey]).success)) continue;
+      if (!projects.has(agent.cwd)) {
+        if (!existsSync(agent.cwd)) continue;
+        projects.set(agent.cwd, projectIdentity(agent.cwd).id);
+      }
+      if (projects.get(agent.cwd) === projectId) executions.push(agent);
+    }
+    cursor = page.pageInfo.nextCursor ?? undefined;
+  } while (cursor);
+  return executions;
+}
+
+export async function assertStoppedTeam(root: PaseoAgent, paseo: PaseoApi, seen = new Set<string>()) {
+  if (seen.has(root.id)) return;
+  seen.add(root.id);
+  const handle = paseo.agents.ref(root.id);
+  const current = (await handle.refresh())?.agent ?? (root.archivedAt ? root : undefined);
+  if (!current) throw new Error(`Related agent ${root.id} is unavailable; refresh and retry`);
+  if (!current.archivedAt) {
+    const run = missionRunSchema.safeParse(current.metadata?.[missionRunKey]).data;
+    const name = current.title || current.id;
+    if (run?.status === "running" || run?.cleanupPending)
+      throw new Error(`Stop the Mission and resolve continuation cleanup for ${name}`);
+    if (current.pendingPermissions.length) throw new Error(`Stop the Mission and resolve pending permissions for ${name}`);
+    if (current.backgroundWork?.count) throw new Error(`Stop the Mission and resolve background work for ${name}`);
+    if (!["idle", "closed", "error"].includes(current.status) || current.activeTurn)
+      throw new Error(`Stop the Mission and wait for ${name} (${current.status})`);
+    const queue = await handle.queue.list();
+    if (queue.held || queue.items.length) throw new Error(`Resolve queued work for ${name}`);
+  }
+  let cursor: string | undefined;
+  do {
+    const page = await paseo.agents.list({ filter: { labels: { "paseo.parent-agent-id": root.id }, includeBackground: true, includeArchived: true }, page: { limit: 100, cursor } });
+    for (const { agent: child } of page.entries) {
+      if (child.labels?.["paseo.parent-agent-id"] !== root.id || ["conductor", "orchestrator"].includes(String(child.metadata?.[roleKey]))) continue;
+      await assertStoppedTeam(child, paseo, seen);
+    }
+    cursor = page.pageInfo.nextCursor ?? undefined;
+  } while (cursor);
 }
 
 function retryable(error: unknown) {
