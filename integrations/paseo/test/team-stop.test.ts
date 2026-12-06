@@ -17,6 +17,7 @@ test("Mission cancellation interrupts the entire native subtree without touching
   const denied: string[] = [];
   const background = new Map([["grandchild", [{ id: "job", canStop: true }]]]);
   const queues = new Map([["child", [{ id: "queued-task" }]]]);
+  let transientInventoryFailures = 0;
   Object.assign(agents.get("child")!, { pendingPermissions: [{ id: "pending-approval" }] });
   const paseo = {
     agents: {
@@ -48,7 +49,13 @@ test("Mission cancellation interrupts the entire native subtree without touching
           agents.get(id)!.pendingPermissions = [];
         },
         backgroundWork: {
-          list: async () => background.get(id) ?? [],
+          list: async () => {
+            if (id === "root" && transientInventoryFailures > 0) {
+              transientInventoryFailures--;
+              throw new Error("Background work inventory temporarily unavailable");
+            }
+            return background.get(id) ?? [];
+          },
           stop: async (item: { id: string }) => {
             stopped.push(item.id);
             background.delete(id);
@@ -69,6 +76,10 @@ test("Mission cancellation interrupts the entire native subtree without touching
   await assert.rejects(stopNativeTeam(agents.get("root") as unknown as PaseoAgent, paseo), /cannot-stop.*not stoppable/);
   assert.equal(agents.get("root")?.status, "idle");
   background.delete("root");
+  transientInventoryFailures = 2;
+  await stopNativeTeam(agents.get("root") as unknown as PaseoAgent, paseo);
+  transientInventoryFailures = 3;
+  await assert.rejects(stopNativeTeam(agents.get("root") as unknown as PaseoAgent, paseo), /root: verify stopped:.*inventory/);
   await stopNativeTeam(agents.get("root") as unknown as PaseoAgent, paseo);
   assert.equal(agents.get("unrelated")?.status, "running");
 });

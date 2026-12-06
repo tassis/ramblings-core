@@ -406,6 +406,9 @@ An old runtime's turn completion never automatically starts another turn.
 If native queue cleanup fails, the panel exposes **Retry continuation cleanup**
 for a paused run or **Retry cancellation** for a cancelled run;
 starting, confirming or rebinding work is disabled until cleanup succeeds.
+Cancellation rechecks the final native state of each agent and retries a
+failed verification once. Earlier transient errors do not keep cancellation
+pending when the final checks verify that all native work has stopped.
 Pause, cancel, recovery and cleanup controls remain available from native
 execution metadata even if Core work records cannot be loaded.
 If another native message or turn is pending at the continuation boundary,

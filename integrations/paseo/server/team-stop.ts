@@ -138,8 +138,9 @@ export async function stopNativeTeam(root: PaseoAgent, paseo: PaseoApi) {
         failures.push(`${id}: refresh: ${String(error)}`);
         continue;
       }
+      const agentFailures: string[] = [];
       const attempt = async (label: string, operation: () => Promise<void>) => {
-        try { await operation(); } catch (error) { failures.push(`${id}: ${label}: ${String(error)}`); }
+        try { await operation(); } catch (error) { agentFailures.push(`${id}: ${label}: ${String(error)}`); }
       };
       for (const permission of [...current.pendingPermissions]) {
         await attempt(`deny permission ${permission.id}`, () => handle.respondToPermission({
@@ -168,15 +169,27 @@ export async function stopNativeTeam(root: PaseoAgent, paseo: PaseoApi) {
       }
       if (current.status === "running" || current.activeTurn)
         await attempt("reload foreground", () => handle.reload().then(() => undefined));
-      await attempt("verify stopped", async () => {
+      const verifyStopped = async () => {
         const verified = (await handle.refresh())?.agent;
         if (!verified) throw new Error("agent disappeared during native team stop");
+        if (verified.archivedAt) return;
         const remainingBackground = await handle.backgroundWork.list();
         const remainingQueue = await handle.queue.list();
         if (!["idle", "closed", "error"].includes(verified.status) || verified.activeTurn ||
             verified.pendingPermissions.length || remainingBackground.length || remainingQueue.items.length)
           throw new Error("native work remains after stop");
-      });
+      };
+      try {
+        await verifyStopped();
+      } catch (error) {
+        // A transient inventory or refresh error should not permanently
+        // retain cancellation when a fresh snapshot proves all work stopped.
+        try {
+          await verifyStopped();
+        } catch (retryError) {
+          failures.push(...agentFailures, `${id}: verify stopped: ${String(retryError)}`);
+        }
+      }
     }
     const before = ids.size;
     try {
