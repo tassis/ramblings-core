@@ -49,6 +49,7 @@ import {
   missionHandoffRpc,
   executionAgentKey,
   workBindRpc,
+  workLifecycleRpc,
   missionConfirmRpc,
   missionRunKey,
   missionRunSchema,
@@ -72,6 +73,7 @@ export function TeamPanel(
   const rpcPreference = useRpc(missionPreferenceRpc);
   const rpcHandoff = useRpc(missionHandoffRpc);
   const rpcBind = useRpc(workBindRpc);
+  const rpcLifecycle = useRpc(workLifecycleRpc);
   const rpcConfirm = useRpc(missionConfirmRpc);
   const rpcDraftEdit = useRpc(draftEditRpc);
   const rpcWork = useRpc(workRpc);
@@ -332,6 +334,7 @@ export function TeamPanel(
   const boundWork = useAgent(agentId ?? "", (agent) => agent.metadata[workKey]);
   const rawRun = useAgent(agentId ?? "", (agent) => agent.metadata[missionRunKey]);
   const agentStatus = useAgent(agentId ?? "", (agent) => agent.status);
+  const agentAttention = useAgent(agentId ?? "", (agent) => agent.attentionReason);
   const storedLinkedId = useAgent(agentId ?? "", (agent) => agent.metadata[executionAgentKey]);
   const linkedAgent = useAgent(typeof storedLinkedId === "string" ? storedLinkedId : "");
   const linkedWorkspace = useWorkspace(linkedAgent?.workspaceId ?? "");
@@ -340,6 +343,7 @@ export function TeamPanel(
   const executionId = agentRole === "conductor" && typeof linkedId === "string" ? linkedId : agentId;
   const linkedRun = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.metadata[missionRunKey]);
   const linkedStatus = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.status);
+  const linkedAttention = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.attentionReason);
   const linkedWork = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.metadata[workKey]);
   const linkedWorkspaceId = useAgent(typeof linkedId === "string" ? linkedId : "", (agent) => agent.workspaceId);
   const parentId = useAgent(agentId ?? "", (agent) => agent.parentAgentId);
@@ -359,6 +363,7 @@ export function TeamPanel(
     !nodes.some(node => node.role === "orchestrator") ? "Add an Orchestrator to the team." :
     unconfiguredRoles.length ? `Choose a harness and model for: ${unconfiguredRoles.join(", ")}.` : "";
   const executionStatus = executionId !== agentId ? linkedStatus : agentStatus;
+  const executionAttention = executionId !== agentId ? linkedAttention : agentAttention;
   const item = works.data?.find((w) => w.id === selected);
   const executingWork = (id: string) => missionRun?.workId === id &&
     (missionRun.status === "running" || !!missionRun.cleanupPending || executionStatus === "running");
@@ -372,8 +377,10 @@ export function TeamPanel(
   const mission = item?.mission?.confirmed?.at(-1);
   const proposal = item?.mission?.proposal;
   const canControlMission = !!agentId && (agentRole === "conductor" || agentRole === "orchestrator");
-  const executionBlocker = item && (missionStartBlocker(item) ??
+  const [reassessment, setReassessment] = useState<string | null>(null);
+  const executionBlocker = item && (missionStartBlocker(item, reassessment !== null) ??
     (missionRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
+      executionAttention === "permission" && (executionId === agentId ? boundWork : linkedWork) === item.id ? "Resolve the native provider permission request first." :
       agentStatus !== "idle" ? "Wait until the current agent is idle." :
       agentRole === "conductor" && linkedWork === item.id && executionStatus !== "idle" ? "Wait until the Orchestrator is idle." :
       agentRole === "conductor" && linkedWork !== item.id && missionRun?.status === "paused" ? "Finish or cancel the previous Mission first." : undefined));
@@ -402,6 +409,25 @@ export function TeamPanel(
     onError: error => setWorkEditorError(String(error)),
   });
   const [launchReview, setLaunchReview] = useState<MissionWork | null>(null);
+  const [lifecycleReview, setLifecycleReview] = useState<{ work: MissionWork; kind: "archive" | "complete" | "manual"; criterionId?: string } | null>(null);
+  const [observation, setObservation] = useState("");
+  const [lifecycleError, setLifecycleError] = useState("");
+  const openLifecycle = (work: MissionWork, kind: "archive" | "complete" | "manual", criterionId?: string) => {
+    setLifecycleError("");
+    setObservation("");
+    setLifecycleReview({ work, kind, criterionId });
+  };
+  const lifecycle = useMutation({
+    mutationFn: async (result?: "passed" | "failed") => {
+      const reviewed = lifecycleReview!;
+      const action = reviewed.kind === "manual"
+        ? { kind: "manual" as const, criterionId: reviewed.criterionId!, result: result!, observation: observation.trim() }
+        : { kind: reviewed.kind };
+      await rpcLifecycle({ agentId: agentId!, workId: reviewed.work.id, revision: reviewed.work.revision, action });
+    },
+    onSuccess: () => { setLifecycleReview(null); void works.refetch(); },
+    onError: error => { setLifecycleError(String(error)); void works.refetch(); },
+  });
   const [evidenceDetail, setEvidenceDetail] = useState<{ title: string; text: string } | null>(null);
   const [launchError, setLaunchError] = useState("");
   const launch = useMutation({
@@ -420,11 +446,13 @@ export function TeamPanel(
         setLaunchReview(confirmed);
         return;
       }
+      const changedPrerequisites = reassessment?.trim() || undefined;
       if (agentRole === "conductor" && linkedWork !== reviewed.id)
-        await rpcHandoff({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision });
+        await rpcHandoff({ agentId: agentId!, workId: reviewed.id, revision: reviewed.revision, reassessment: changedPrerequisites });
       else
-        await rpcMission({ agentId: executionId!, action: "start", workId: reviewed.id, revision: reviewed.revision, runId: missionRun?.id });
+        await rpcMission({ agentId: executionId!, action: changedPrerequisites ? "reassess" : "start", workId: reviewed.id, revision: reviewed.revision, runId: missionRun?.id, reassessment: changedPrerequisites });
       setLaunchReview(null);
+      setReassessment(null);
     },
     onMutate: () => setLaunchError(""),
     onError: error => setLaunchError(String(error)),
@@ -633,6 +661,7 @@ export function TeamPanel(
                 {button(`${!saveToProject ? "✓ " : ""}User default`, () => setSaveToProject(false))}
               </View> : null}
               {deployBlocker ? <Text style={{ color: theme.colors.statusWarning }}>{deployBlocker}</Text> : null}
+              <Text style={muted}>Deploy stages every configured role. Starting a Mission without deploying creates collaborators only when needed.</Text>
               {linkedId ? <Text style={muted}>Deploy creates fresh sessions and retains the previous workspace.</Text> : null}
               {button(deploy.isPending ? "Deploying…" : linkedId ? "Deploy new team" : "Deploy", () => deploy.mutate({ replace: !!linkedId, expectedAgentId: linkedId ?? undefined, saveProject: draft ? saveToProject : undefined }), !!deployBlocker || deploy.isPending || save.isPending || (!!draft && saveToProject && !cwd))}
             </> : null}
@@ -675,6 +704,8 @@ export function TeamPanel(
             <View key={item.id} style={{ padding: 8, gap: 6 }}>
               <Text style={{ ...text, fontSize: 18, fontWeight: "600" }}>{item.title}</Text>
               <Text style={muted}>{missionStatus(item, missionRun)}</Text>
+              {missionRun?.workId === item.id && executionAttention === "permission" ? <Text style={{ color: theme.colors.statusWarning }}>Provider permission request: resolve it in the native agent session before resuming. Ramblings does not approve permissions.</Text> : null}
+              {missionRun?.workId === item.id && executionStatus === "error" ? <Text style={{ color: theme.colors.statusDanger }}>Runtime failure: inspect the native session and reopen it before resuming.</Text> : null}
               {agentId && boundWork !== item.id
                 ? button(
                     "Bind only (for editing)",
@@ -688,7 +719,16 @@ export function TeamPanel(
                   )
                 : null}
               {canControlMission && ["draft", "active"].includes(item.status) && (proposal || mission) ?
-                button(proposal ? "Review & confirm Mission" : "Review & start Mission", () => { setLaunchError(""); setLaunchReview(item); }, missionRun?.status === "running") : null}
+                button(proposal ? "Review & confirm Mission" : "Review & start Mission", () => { setLaunchError(""); setReassessment(null); setLaunchReview(item); }, missionRun?.status === "running") : null}
+              {canControlMission && item.status === "active" && !proposal && item.checklist?.some(task => task.status === "blocked") ?
+                button("Reassess blockers & resume", () => { setLaunchError(""); setReassessment(""); setLaunchReview(item); }, executingWork(item.id)) : null}
+              {canControlMission && item.status === "active" && mission && !proposal &&
+                mission.acceptance.every(c => !!item.mission?.evidence?.[c.id]) &&
+                (item.checklist ?? []).every(t => ["completed", "skipped"].includes(t.status))
+                ? button("Complete verified Mission", () => openLifecycle(item, "complete"), executingWork(item.id)) : null}
+              {canControlMission && item.status !== "archived" ?
+                button("Archive Work Item", () => openLifecycle(item, "archive"), executingWork(item.id)) : null}
+              {executingWork(item.id) ? <Text style={muted}>Stop execution and resolve pending cleanup before archiving or submitting verification.</Text> : null}
               <Text style={{ ...text, fontWeight: "600", marginTop: 8 }}>
                 Mission
               </Text>
@@ -729,12 +769,24 @@ export function TeamPanel(
                 ) : null,
               )}
               {mission ? <MissionSection key="acceptance" {...sectionState(item.id, "acceptance")} title={`Acceptance · ${mission.acceptance.filter(c => !!item.mission?.evidence?.[c.id]).length}/${mission.acceptance.length} verified`} theme={theme}>
-              {mission.acceptance.map((c) => (
+              {mission.acceptance.map((c) => {
+                const check = item.mission?.manual_checks?.[c.id];
+                return (
                 <MissionEntry key={c.id} title={c.text} theme={theme}
-                  status={item.mission?.evidence?.[c.id] ? "✓ Verified" : "○ Pending"}
+                  status={check?.status === "pending" ? "Waiting for user verification" : check?.status === "failed" ? "User verification failed" : check?.status === "passed" ? "✓ User verified" : item.mission?.evidence?.[c.id] ? "✓ Verified" : "○ Pending"}
                   color={item.mission?.evidence?.[c.id] ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
-                  onEvidence={item.mission?.evidence?.[c.id] ? () => setEvidenceDetail({ title: c.text, text: item.mission!.evidence![c.id] }) : undefined} />
-              ))}
+                  onEvidence={item.mission?.evidence?.[c.id] ? () => setEvidenceDetail({ title: c.text, text: item.mission!.evidence![c.id] }) : undefined}>
+                  {check ? <>
+                    <Text style={muted}>Reason: {check.reason}</Text>
+                    <Text selectable style={text}>Steps: {check.steps}</Text>
+                    <Text selectable style={text}>Expected: {check.expected}</Text>
+                    <Text selectable style={muted}>Prior evidence: {check.prior_evidence}</Text>
+                    {check.observation ? <Text selectable style={text}>User observation: {check.observation}</Text> : null}
+                    {canControlMission && check.status === "pending" && item.status === "active" && !proposal ?
+                      button("Submit user verification", () => openLifecycle(item, "manual", c.id), executingWork(item.id)) : null}
+                  </> : null}
+                </MissionEntry>);
+              })}
               </MissionSection> : null}
               <MissionSection key="checklist" {...sectionState(item.id, "checklist")} title={`Checklist · ${item.checklist?.filter(t => t.status === "completed" || t.status === "skipped").length ?? 0}/${item.checklist?.length ?? 0} settled`} theme={theme}>
               {canEditChecklist ? button("Add pending task", () => openWorkEditor({ operation: "add_task", value: { id: "", title: "" } })) : null}
@@ -1039,7 +1091,7 @@ export function TeamPanel(
           {button("Close", () => setEvidenceDetail(null))}
         </Modal.Content>
       </Modal>
-      <Modal title="Review Mission" open={!!launchReview} onOpenChange={open => { if (!open && !launch.isPending) setLaunchReview(null); }}>
+      <Modal title="Review Mission" open={!!launchReview} onOpenChange={open => { if (!open && !launch.isPending) { setLaunchReview(null); setReassessment(null); } }}>
         <Modal.Content>
           {launchReview ? <>
             <Text style={{ ...text, fontSize: 18, fontWeight: "600" }}>{launchReview.title}</Text>
@@ -1059,10 +1111,41 @@ export function TeamPanel(
             })()}
             <Text style={muted}>3. Execution · {preference.data ? "Automatic continuation enabled" : "One turn at a time"}</Text>
             {launchReview.mission?.proposal ? <Text style={muted}>Confirming replaces the current objective and clears previous acceptance evidence. Execution requires a separate Start.</Text> : null}
+            {reassessment !== null ? <>
+              <Text style={muted}>Describe what changed. The Orchestrator will verify prerequisites and retain any unresolved blockers.</Text>
+              <TextInput multiline value={reassessment} onChangeText={setReassessment} style={{ ...text, minHeight: 80, padding: 8, borderWidth: 1, borderColor: theme.colors.border }} />
+            </> : null}
             {launchError ? <Text style={{ color: theme.colors.statusDanger }}>{launchError}</Text> : null}
             {!launchReview.mission?.proposal && executionBlocker ? <Text style={{ color: theme.colors.statusWarning }}>{executionBlocker}</Text> : null}
-            {button(launch.isPending ? "Please wait…" : launchReview.mission?.proposal ? "Confirm Mission" : "Start Mission", () => launch.mutate(launchReview.mission?.proposal ? "confirm" : "start"), launch.isPending || agentStatus !== "idle" || missionRun?.status === "running" || !!missionRun?.cleanupPending || (!launchReview.mission?.proposal && !!executionBlocker))}
-            {button("Close", () => setLaunchReview(null), launch.isPending)}
+            {button(launch.isPending ? "Please wait…" : launchReview.mission?.proposal ? "Confirm Mission" : reassessment !== null ? "Reassess & resume" : "Start Mission", () => launch.mutate(launchReview.mission?.proposal ? "confirm" : "start"), launch.isPending || agentStatus !== "idle" || missionRun?.status === "running" || !!missionRun?.cleanupPending || (!launchReview.mission?.proposal && !!executionBlocker) || (reassessment !== null && !reassessment.trim()))}
+            {button("Close", () => { setLaunchReview(null); setReassessment(null); }, launch.isPending)}
+          </> : null}
+        </Modal.Content>
+      </Modal>
+      <Modal title={lifecycleReview?.kind === "archive" ? "Archive Work Item" : lifecycleReview?.kind === "complete" ? "Complete Mission" : "User verification"} open={!!lifecycleReview} onOpenChange={open => { if (!open && !lifecycle.isPending) setLifecycleReview(null); }}>
+        <Modal.Content>
+          {lifecycleReview ? <>
+            <Text style={text}>{lifecycleReview.work.title} · revision {lifecycleReview.work.revision}</Text>
+            {lifecycleReview.kind === "archive" ? <Text style={muted}>Archive closes this Work Item without implying successful verification. History, documents and agent sessions are retained.</Text> : lifecycleReview.kind === "complete" ? <Text style={muted}>Complete only after every acceptance criterion and checklist task is settled.</Text> : <>
+              <Text style={text}>{lifecycleReview.work.mission?.confirmed?.at(-1)?.acceptance.find(c => c.id === lifecycleReview.criterionId)?.text}</Text>
+              {(() => {
+                const check = lifecycleReview.work.mission?.manual_checks?.[lifecycleReview.criterionId!];
+                return check ? <>
+                  <Text style={muted}>Reason: {check.reason}</Text>
+                  <Text selectable style={text}>Steps: {check.steps}</Text>
+                  <Text selectable style={text}>Expected: {check.expected}</Text>
+                  <Text selectable style={muted}>Prior evidence: {check.prior_evidence}</Text>
+                </> : null;
+              })()}
+              <Text style={muted}>Enter your actual observation, including what failed if applicable.</Text>
+              <TextInput multiline value={observation} onChangeText={setObservation} style={{ ...text, minHeight: 80, padding: 8, borderWidth: 1, borderColor: theme.colors.border }} />
+            </>}
+            {lifecycleError ? <Text style={{ color: theme.colors.statusDanger }}>{lifecycleError}</Text> : null}
+            {lifecycleReview.kind === "manual" ? <>
+              {button("Submit passed", () => lifecycle.mutate("passed"), lifecycle.isPending || !observation.trim())}
+              {button("Submit failed", () => lifecycle.mutate("failed"), lifecycle.isPending || !observation.trim())}
+            </> : button(lifecycleReview.kind === "archive" ? "Confirm archive" : "Confirm completion", () => lifecycle.mutate(undefined), lifecycle.isPending)}
+            {button("Cancel", () => setLifecycleReview(null), lifecycle.isPending)}
           </> : null}
         </Modal.Content>
       </Modal>

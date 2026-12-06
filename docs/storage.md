@@ -24,6 +24,18 @@ current. Core records the caller's confirmation assertion, not independent proof
 of human approval. Checklist tasks may be revised by the primary agent and
 optionally reference current acceptance criteria.
 
+An optional `mission.manual_checks` map records current criterion-specific
+requests for user verification (`reason`, `steps`, `expected`, `prior_evidence`,
+`status`, and `observation` after submission). Missing maps in prior records
+remain valid. Requests and results require an active confirmed objective, no
+pending proposal and an exact Work Item revision. Confirmation clears the map
+with acceptance evidence. Only a passed result records evidence, prefixed
+with `User manual verification:`; a failed result retains the observation
+without satisfying the criterion. Ordinary recording cannot overwrite a
+manual check; a retry retains the previous failed observation in prior evidence,
+and explicit evidence clearing removes its check. Core records the
+caller's assertion of a user observation and does not itself authenticate the user.
+
 Completion requires settled tasks and evidence for every confirmed acceptance
 criterion, with no pending mission proposal. Checklist-only work may also
 complete if all tasks are settled; an empty draft cannot complete.

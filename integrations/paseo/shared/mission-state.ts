@@ -9,10 +9,16 @@ export function hasBlockedRemainingTasks(work: MissionWork) {
     !tasks.some(task => task.status === "pending" || task.status === "working");
 }
 
-export function missionStartBlocker(work: MissionWork) {
+export function waitingForManualChecks(work: MissionWork) {
+  return Object.values(work.mission?.manual_checks ?? {}).some(check => check.status === "pending");
+}
+
+export function missionStartBlocker(work: MissionWork, reassessment = false) {
   if (work.status !== "active" || !work.mission?.confirmed?.length || work.mission.proposal)
     return "Start requires an active confirmed Mission without a pending proposal";
-  if (hasBlockedRemainingTasks(work))
+  if (waitingForManualChecks(work))
+    return "Waiting for user verification";
+  if (!reassessment && hasBlockedRemainingTasks(work))
     return "Remaining checklist tasks are blocked";
   return undefined;
 }
@@ -23,6 +29,8 @@ export function missionStatus(work: MissionWork, run?: MissionRun) {
   if (work.status === "archived") return "Archived";
   if (run?.workId === work.id && run.status === "running") return "Running";
   if (work.mission?.proposal) return "Needs discussion";
+  if (waitingForManualChecks(work)) return "Waiting for user verification";
+  if (Object.values(work.mission?.manual_checks ?? {}).some(check => check.status === "failed")) return "User verification failed";
   if (hasBlockedRemainingTasks(work)) return "Blocked";
   if (run?.workId === work.id && run.status === "paused") return "Paused";
   if (run?.workId === work.id && run.status === "cancelled") return "Cancelled";

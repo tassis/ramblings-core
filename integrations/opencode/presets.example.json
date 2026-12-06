@@ -8,6 +8,6 @@
   "orchestrator": {
     "role": "orchestrator",
     "model": "provider/model",
-    "skills": ["planning", "implementation", "verification", "objective-alignment"]
+    "skills": ["planning", "implementation", "delegation", "verification", "objective-alignment"]
   }
 }

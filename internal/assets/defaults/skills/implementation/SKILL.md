@@ -24,7 +24,7 @@ An update replaces the whole task; preserve its relevant phase, notes, acceptanc
 
 ## 3. Execute focused slices
 
-- Choose the next useful task yourself; use available collaborators only when appropriate and authorized.
+- Choose the next useful task yourself. Default to direct implementation for small or tightly coupled work. Use the delegation method to decide when parallel work, specialist research or independent technical judgment warrants collaboration. Honor configured independent review and explicit user delegation requests within the configured capabilities.
 - Keep changes scoped, inspect returned work, and run meaningful checks.
 - Re-read the objective when material new information appears. Seek confirmation before changing agreed scope or design.
 - Update progress after meaningful changes, not for every tool call.

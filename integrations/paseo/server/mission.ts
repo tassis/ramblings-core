@@ -2,13 +2,13 @@ import { randomUUID } from "node:crypto";
 import { defineAgentTool, type PluginServerContext, type PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { PaseoAgent, PaseoAgentHandle, PaseoApi } from "./paseo-types";
-import { missionConfirmRpc, missionControlRpc, missionHandoffRpc, deployPresetRpc, activatePresetRpc, deployedRolesKey, retiredExecutionKey, executionAgentKey, missionRunKey, missionRunSchema, roleKey, roleConfigKey, projectTeamKey, nodeSchema, workBindRpc, workKey, workSchema, type MissionRun } from "../shared/contract";
+import { missionConfirmRpc, missionControlRpc, missionHandoffRpc, deployPresetRpc, activatePresetRpc, deployedRolesKey, retiredExecutionKey, executionAgentKey, missionRunKey, missionRunSchema, roleKey, roleConfigKey, projectTeamKey, nodeSchema, workBindRpc, workLifecycleRpc, workKey, workSchema, type MissionRun } from "../shared/contract";
 import { core, showWork, roleNode, readProjectTeam, readTeam, missionPreference, projectIdentity } from "./core";
 import { missionPreferenceRpc } from "../shared/contract";
 import { draftEditRpc } from "../shared/contract";
 import { draftWork } from "./drafting";
 import { checkPrimaryPolicy, checkWorkerPolicy } from "./permissions";
-import { hasBlockedRemainingTasks, missionStartBlocker } from "../shared/mission-state";
+import { hasBlockedRemainingTasks, missionStartBlocker, waitingForManualChecks } from "../shared/mission-state";
 import { beginTeamStop, endTeamStop, stopNativeTeam, teamKey, teamSerial, teamStopping } from "./team-stop";
 
 function validateModel(agent: PaseoAgent) {
@@ -27,6 +27,10 @@ function validateModel(agent: PaseoAgent) {
 
 const continuation = (id: string) =>
   `Continue the explicitly started Ramblings Mission ${id}. Read the current Work Item and confirmed objective, constraints, decisions, and relevant documents. Reconcile changes before acting. A material change requires a proposal and explicit user confirmation; do not confirm it yourself. If a proposal is pending, pause and let the user review it. Choose the next useful task, implement or coordinate using native collaboration, and independently verify results. Update the checklist and acceptance evidence. Progress reports do not end the Mission. Complete through the Core CLI only when all acceptance criteria are verified. If user input or a concrete blocker is necessary, record it and use ramblings_pause_mission. Do not wait for routine approval.`;
+
+function executionPrompt(id: string, reassessment?: string) {
+  return continuation(id) + (reassessment ? `\nThe user requested reassessment of blocked work and reported: ${reassessment}\nIndependently check the relevant prerequisites before changing any blocked task. Keep unresolved blockers; do not infer permission approval or proposal confirmation.` : "");
+}
 
 function runOf(agent: Pick<PaseoAgent, "metadata">) {
   return missionRunSchema.safeParse(agent.metadata?.[missionRunKey]).data;
@@ -97,13 +101,13 @@ export function registerMissionExecution(server: PluginServerContext) {
     } while (cursor);
   }
 
-  async function dispatch(agent: PaseoAgentHandle, run: MissionRun) {
+  async function dispatch(agent: PaseoAgentHandle, run: MissionRun, reassessment?: string) {
     return teamSerial(teamKey({ id: agent.id }), async () => {
       run = { ...run, continuationMessageId: randomUUID(), activeTurnId: undefined };
       await save(agent, run);
       try {
         if (stopped || teamStopping(teamKey({ id: agent.id }))) throw new Error("Mission execution is stopping");
-        await agent.send(continuation(run.workId), { activeTurnBehavior: "queue", messageId: run.continuationMessageId });
+        await agent.send(executionPrompt(run.workId, reassessment), { activeTurnBehavior: "queue", messageId: run.continuationMessageId });
       } catch (error) {
         return stopContinuation(agent, run, "paused", `Continuation failed: ${String(error)}`);
       }
@@ -168,7 +172,8 @@ export function registerMissionExecution(server: PluginServerContext) {
     return stopContinuation(handle, run, "paused", "Execution interrupted; inspect native session and resume explicitly");
   }
 
-  server.handle(missionControlRpc, async ({ agentId, action, workId, revision, runId }, { paseo }) => {
+  server.handle(missionControlRpc, async ({ agentId, action, workId, revision, runId, reassessment }, { paseo }) => {
+    const starting = action === "start" || action === "reassess";
     const control = () => serial(agentId, async () => {
       const handle = paseo.agents.ref(agentId);
       const agent = (await handle.refresh())?.agent;
@@ -189,7 +194,7 @@ export function registerMissionExecution(server: PluginServerContext) {
           throw new Error("Wait until the native agent stops; use pause instead");
         return recover(handle, agent, previous);
       }
-      if (action !== "start") {
+      if (!starting) {
         if (!previous || previous.status === "completed" || (previous.status === "cancelled" && (action !== "cancel" || !previous.cleanupPending)))
           throw new Error("No unfinished Mission run");
         return action === "cancel"
@@ -204,16 +209,20 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (agent.status !== "idle" || agent.pendingPermissions.length) throw new Error("Wait until the agent is idle");
       if (!workId || agent.metadata?.[workKey] !== workId) throw new Error("Bind the Mission Work Item first");
       const work = showWork(agent.cwd, workId);
+      if (action === "reassess" && revision === undefined)
+        throw new Error("Review the current Work Item revision before reassessment");
       if (revision !== undefined && work.revision !== revision)
         throw new Error("Review the current confirmed Mission before starting execution");
-      const blocker = missionStartBlocker(work);
+      if (action === "reassess" && (!reassessment || !work.checklist?.some(task => task.status === "blocked")))
+        throw new Error("Reassessment requires blocked tasks and an explicit description of changed prerequisites");
+      const blocker = missionStartBlocker(work, action === "reassess");
       if (blocker) throw new Error(blocker);
       const queue = await handle.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
       await assertProjectAvailable(agent, agentId, paseo);
-      return dispatch(handle, { id: randomUUID(), runtimeId, workId, status: "running", revision: work.revision, confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0 });
+      return dispatch(handle, { id: randomUUID(), runtimeId, workId, status: "running", revision: work.revision, confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0 }, action === "reassess" ? reassessment : undefined);
     });
-    return action === "start" ? projectStart(agentId, paseo, control) : control();
+    return starting ? projectStart(agentId, paseo, control) : control();
   });
 
   server.handle(activatePresetRpc, async ({ agentId, project }, { paseo }) =>
@@ -345,7 +354,7 @@ export function registerMissionExecution(server: PluginServerContext) {
     }),
   );
 
-  server.handle(missionHandoffRpc, async ({ agentId, workId, revision }, { paseo }) =>
+  server.handle(missionHandoffRpc, async ({ agentId, workId, revision, reassessment }, { paseo }) =>
     projectStart(agentId, paseo, () => serial(agentId, async () => {
       const parent = paseo.agents.ref(agentId);
       const agent = (await parent.refresh())?.agent;
@@ -373,7 +382,9 @@ export function registerMissionExecution(server: PluginServerContext) {
         }
       }
       const work = showWork(agent.cwd, workId);
-      if (work.revision !== revision || missionStartBlocker(work))
+      if (reassessment && !work.checklist?.some(task => task.status === "blocked"))
+        throw new Error("No blocked task to reassess");
+      if (work.revision !== revision || missionStartBlocker(work, !!reassessment))
         throw new Error("Review the current confirmed Mission before starting execution");
       const projectTeam = agent.metadata?.[projectTeamKey];
       const team = projectTeam ? readProjectTeam(agent.cwd) : undefined;
@@ -398,7 +409,7 @@ export function registerMissionExecution(server: PluginServerContext) {
           const queue = await handle.queue.list();
           if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
           await handle.setMetadata({ [workKey]: workId });
-          await dispatch(handle, run);
+          await dispatch(handle, run, reassessment);
           return existing.id;
         });
       }
@@ -417,10 +428,74 @@ export function registerMissionExecution(server: PluginServerContext) {
           [missionRunKey]: run, ...(team ? { [projectTeamKey]: team.id } : {}),
         },
         clientMessageId: run.continuationMessageId,
-        prompt: continuation(workId),
+        prompt: executionPrompt(workId, reassessment),
       });
       await parent.setMetadata({ [executionAgentKey]: child.id });
       return child.id;
+    })),
+  );
+
+  // Lifecycle operations are serialized with every Mission start in this project.
+  server.handle(workLifecycleRpc, async ({ agentId, workId, revision, action }, { paseo }) =>
+    projectStart(agentId, paseo, () => serial(agentId, async () => {
+      const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+      if (!agent || agent.archivedAt || !["conductor", "orchestrator"].includes(String(agent.metadata?.[roleKey])))
+        throw new Error("Select a Ramblings Conductor or Orchestrator");
+      const work = showWork(agent.cwd, workId);
+      if (work.revision !== revision) throw new Error("Work Item revision changed; refresh and review");
+      if (work.status === "archived") throw new Error("Work Item is already archived");
+      const projectId = projectIdentity(agent.cwd).id;
+      const roots: PaseoAgent[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await paseo.agents.list({ page: { limit: 100, cursor }, filter: { includeBackground: true, includeArchived: true } });
+        for (const { agent: candidate } of page.entries) {
+          const run = runOf(candidate);
+          const matchesRun = run?.workId === workId && (candidate.archivedAt || run.status === "running" || run.cleanupPending);
+          if ((candidate.metadata?.[workKey] !== workId && !matchesRun) ||
+              projectIdentity(candidate.cwd).id !== projectId) continue;
+          roots.push(candidate);
+        }
+        cursor = page.pageInfo.nextCursor ?? undefined;
+      } while (cursor);
+      const locked = async (index: number): Promise<number> => {
+        if (index < roots.length)
+          return teamSerial(teamKey(roots[index]), () => locked(index + 1));
+        const seen = new Set<string>();
+        const assertStopped = async (candidate: PaseoAgent) => {
+          const id = candidate.id;
+          if (seen.has(id)) return;
+          seen.add(id);
+          const handle = paseo.agents.ref(id);
+          const current = (await handle.refresh())?.agent ?? (candidate.archivedAt ? candidate : undefined);
+          if (!current) throw new Error("A related agent is unavailable; refresh and retry");
+          if (!current.archivedAt) {
+            const run = runOf(current);
+            if (run?.status === "running" || run?.cleanupPending || !["idle", "closed", "error"].includes(current.status) ||
+                current.activeTurn || current.pendingPermissions.length || current.backgroundWork?.count)
+              throw new Error("Stop the Mission and resolve permissions/background work before changing its lifecycle");
+            const queue = await handle.queue.list();
+            if (queue.held || queue.items.length) throw new Error("Resolve queued work before changing its lifecycle");
+          }
+          let cursor: string | undefined;
+          do {
+            const page = await paseo.agents.list({ filter: { labels: { "paseo.parent-agent-id": id }, includeBackground: true, includeArchived: true }, page: { limit: 100, cursor } });
+            for (const { agent: child } of page.entries) {
+              if (child.labels?.["paseo.parent-agent-id"] !== id || ["conductor", "orchestrator"].includes(String(child.metadata?.[roleKey]))) continue;
+              await assertStopped(child);
+            }
+            cursor = page.pageInfo.nextCursor ?? undefined;
+          } while (cursor);
+        };
+        for (const root of roots) await assertStopped(root);
+        const flags = ["--revision", String(revision), "--project", agent.cwd];
+        const args = action.kind === "manual"
+          ? ["acceptance", "submit-manual", ...flags, "--", workId, action.criterionId, action.result, action.observation]
+          : ["work", action.kind, ...flags, workId];
+        return workSchema.parse(core(args, agent.cwd)).revision;
+      };
+      roots.sort((a, b) => a.id.localeCompare(b.id));
+      return locked(0);
     })),
   );
 
@@ -557,6 +632,8 @@ export function registerMissionExecution(server: PluginServerContext) {
           return pause("Confirmed Mission changed; review and resume explicitly");
         if (hasBlockedRemainingTasks(work))
           return pause("Remaining checklist tasks are blocked");
+        if (waitingForManualChecks(work))
+          return pause("Waiting for user verification");
         if (!missionPreference(current.cwd))
           return pause("Auto execution is off; review and resume explicitly");
         if (current.pendingPermissions.length) return pause("Permission decision required");

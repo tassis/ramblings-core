@@ -20,9 +20,37 @@ type Objective struct {
 }
 
 type Mission struct {
-	Confirmed []Objective       `json:"confirmed,omitempty"`
-	Proposal  *Objective        `json:"proposal,omitempty"`
-	Evidence  map[string]string `json:"evidence,omitempty"`
+	Confirmed    []Objective            `json:"confirmed,omitempty"`
+	Proposal     *Objective             `json:"proposal,omitempty"`
+	Evidence     map[string]string      `json:"evidence,omitempty"`
+	ManualChecks map[string]ManualCheck `json:"manual_checks,omitempty"`
+}
+
+// ManualCheck is a request for a user observation of a current criterion.
+type ManualCheck struct {
+	Reason        string `json:"reason"`
+	Steps         string `json:"steps"`
+	Expected      string `json:"expected"`
+	PriorEvidence string `json:"prior_evidence"`
+	Status        string `json:"status"`
+	Observation   string `json:"observation,omitempty"`
+}
+
+func (c ManualCheck) validate() error {
+	if strings.TrimSpace(c.Reason) == "" || strings.TrimSpace(c.Steps) == "" || strings.TrimSpace(c.Expected) == "" || strings.TrimSpace(c.PriorEvidence) == "" {
+		return fmt.Errorf("manual check requires reason, steps, expected result and prior evidence")
+	}
+	switch c.Status {
+	case "pending":
+		if c.Observation == "" {
+			return nil
+		}
+	case "passed", "failed":
+		if strings.TrimSpace(c.Observation) != "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid manual check status or observation")
 }
 
 type Task struct {
@@ -66,6 +94,11 @@ func (i Item) validateTracking() error {
 		for id, evidence := range m.Evidence {
 			if !m.hasCriterion(id) || strings.TrimSpace(evidence) == "" {
 				return fmt.Errorf("invalid acceptance evidence %q", id)
+			}
+		}
+		for id, check := range m.ManualChecks {
+			if !m.hasCriterion(id) || check.validate() != nil || (check.Status == "passed") != (m.Evidence[id] != "") {
+				return fmt.Errorf("invalid manual check %q", id)
 			}
 		}
 	}
@@ -131,6 +164,7 @@ func (i *Item) Confirm() error {
 	m.Confirmed = append(m.Confirmed, *m.Proposal)
 	m.Proposal = nil
 	m.Evidence = nil
+	m.ManualChecks = nil
 	// Task links belong to the old objective; retain only links still present.
 	for n := range i.Checklist {
 		task := &i.Checklist[n]
@@ -155,8 +189,60 @@ func (i *Item) SetEvidence(id, evidence string) error {
 	}
 	if strings.TrimSpace(evidence) == "" {
 		delete(i.Mission.Evidence, id)
+		delete(i.Mission.ManualChecks, id)
 	} else {
+		if _, exists := i.Mission.ManualChecks[id]; exists {
+			return fmt.Errorf("criterion has a manual check; submit its result or explicitly clear it first")
+		}
 		i.Mission.Evidence[id] = evidence
+	}
+	return nil
+}
+
+func (i *Item) RequestManualCheck(id string, check ManualCheck) error {
+	if i.Status != "active" || !i.Mission.hasCriterion(id) || i.Mission.Proposal != nil {
+		return fmt.Errorf("manual check requires an active confirmed criterion without a proposal")
+	}
+	if i.Mission.Evidence[id] != "" {
+		return fmt.Errorf("criterion already has acceptance evidence")
+	}
+	if previous, exists := i.Mission.ManualChecks[id]; exists && previous.Status == "failed" {
+		check.PriorEvidence = previous.PriorEvidence + "\nPrevious user verification failed: " + previous.Observation + "\n" + check.PriorEvidence
+	}
+	check.Status = "pending"
+	check.Observation = ""
+	if err := check.validate(); err != nil {
+		return err
+	}
+	if i.Mission.ManualChecks == nil {
+		i.Mission.ManualChecks = map[string]ManualCheck{}
+	}
+	i.Mission.ManualChecks[id] = check
+	return nil
+}
+
+func (i *Item) SubmitManualCheck(id, result, observation string) error {
+	if i.Status != "active" || !i.Mission.hasCriterion(id) || i.Mission.Proposal != nil {
+		return fmt.Errorf("manual result requires an active confirmed criterion without a proposal")
+	}
+	check, exists := i.Mission.ManualChecks[id]
+	if !exists || check.Status != "pending" {
+		return fmt.Errorf("no pending manual check for %q", id)
+	}
+	if result != "passed" && result != "failed" {
+		return fmt.Errorf("manual result must be passed or failed")
+	}
+	check.Status = result
+	check.Observation = strings.TrimSpace(observation)
+	if err := check.validate(); err != nil {
+		return err
+	}
+	i.Mission.ManualChecks[id] = check
+	if result == "passed" {
+		if i.Mission.Evidence == nil {
+			i.Mission.Evidence = map[string]string{}
+		}
+		i.Mission.Evidence[id] = "User manual verification: " + check.Observation
 	}
 	return nil
 }

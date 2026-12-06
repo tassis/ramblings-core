@@ -43,6 +43,7 @@ import {
   projectTeamSaveRpc,
   executionAgentKey,
   workBindRpc,
+  workLifecycleRpc,
   type MissionRun,
 } from "../shared/contract";
 
@@ -423,6 +424,12 @@ test("open hooks activate only explicit role metadata", async () => {
   const originalTeam = readTeam();
   saveTeam([{ role: "orchestrator", provider: "opencode", model: "fixed-model", skills: [] }]);
   try {
+    const orchestrator = await open({ request: {
+      ...request, metadata: { [roleKey]: "orchestrator" },
+    } });
+    assert.match(orchestrator.appendSystemPrompt[1], /Default to direct implementation/);
+    assert.match(orchestrator.appendSystemPrompt[1], /delegation: read .*\/delegation\/SKILL\.md/);
+    assert.match(orchestrator.appendSystemPrompt[1], /implementation: read .*\/implementation\/SKILL\.md/);
     await assert.rejects(create({ request: {
       metadata: { [roleKey]: "orchestrator" },
       config: { provider: "opencode", model: "wrong" },
@@ -679,7 +686,7 @@ test("follow-up only reaches the caller's configured idle collaborator", async (
   saveProjectTeam(project, [node]);
   const team = readProjectTeam(project);
   const parent = { id: "parent", cwd: project, workspaceId: "discussion", metadata: { [roleKey]: "conductor", [projectTeamKey]: team.id } };
-  const child = { id: "child", cwd: project, workspaceId: "discussion", labels: { "paseo.parent-agent-id": "parent" },
+  const child = { id: "child", cwd: project, workspaceId: "discussion", provider: node.provider, model: node.model, labels: { "paseo.parent-agent-id": "parent" },
     metadata: { [roleKey]: "librarian", [roleConfigKey]: team.nodes[0], [projectTeamKey]: team.id }, status: "idle", pendingPermissions: [] };
   const messages: string[] = [];
   const handles = {
@@ -693,13 +700,19 @@ test("follow-up only reaches the caller's configured idle collaborator", async (
   child.labels["paseo.parent-agent-id"] = "another-parent";
   assert.equal((await tool.execute(input, context)).isError, true);
   child.labels["paseo.parent-agent-id"] = parent.id;
+  child.model = "vendor/different";
+  assert.equal((await tool.execute(input, context)).isError, true);
+  child.model = node.model;
   child.status = "running";
   assert.equal((await tool.execute(input, context)).isError, true);
   assert.deepEqual(messages, [input.assignment]);
 });
 
-test("Conductor handoff requires the displayed confirmed revision and creates one native execution child", async () => {
-  const nodes = [{ role: "orchestrator", provider: "opencode", model: "vendor/model", skills: ["implementation"] }];
+test("Conductor handoff requires the displayed confirmed revision and creates only the Orchestrator even with configured collaborators", async () => {
+  const nodes = [
+    { role: "orchestrator", provider: "opencode", model: "vendor/model", skills: ["implementation"] },
+    { role: "librarian", provider: "opencode", model: "vendor/model", modeId: "plan", permissionPolicy: "native" as const, skills: ["verification"] },
+  ];
   saveProjectTeam(project, nodes);
   const team = readProjectTeam(project);
   const item = core(["work", "create", "Handoff"], project) as { id: string };
@@ -749,6 +762,88 @@ test("Conductor handoff requires the displayed confirmed revision and creates on
   }
 });
 
+test("Lifecycle actions preserve blockers, verify user observations and archive only stopped work", async () => {
+  const item = core(["work", "create", "Lifecycle"], project) as { id: string };
+  const objective = '{"objective":"Verify","acceptance":[{"id":"A1","text":"Device"},{"id":"A2","text":"Automated"}]}';
+  const change = (args: string[], revision: number) => core([...args, "--revision", String(revision)], project) as { revision: number };
+  change(["mission", "propose", item.id, objective], 1);
+  change(["mission", "confirm", item.id], 2);
+  const blocked = { id: "T1", title: "Device prerequisite", status: "blocked", blocker: "Missing device" };
+  change(["checklist", "add", item.id, JSON.stringify(blocked)], 3);
+  const metadata: Record<string, unknown> = {
+    [roleKey]: "orchestrator", [workKey]: item.id,
+    [roleConfigKey]: { role: "orchestrator", provider: "opencode", model: "vendor/model", skills: [] },
+  };
+  const agent = { id: "lifecycle", cwd: project, provider: "opencode", model: "vendor/model", status: "idle", pendingPermissions: [], metadata };
+  const worker = { id: "worker", cwd: project, status: "running", pendingPermissions: [], metadata: { [roleKey]: "reviewer" }, labels: { "paseo.parent-agent-id": agent.id } };
+  const other = { id: "other", cwd: project, status: "running", pendingPermissions: [], metadata: { [roleKey]: "orchestrator", [workKey]: "other" } };
+  const messages: string[] = [];
+  const handles = new Map([agent, worker, other].map(snapshot => [snapshot.id, {
+    refresh: async () => ({ agent: snapshot }),
+    queue: { list: async () => ({ held: false, items: [] }) },
+    setMetadata: async (patch: Record<string, unknown>) => Object.assign(metadata, patch),
+    send: async (message: string) => { messages.push(message); },
+  }]));
+  const context = { paseo: { agents: {
+    ref: (id: string) => handles.get(id),
+    list: async (opts?: any) => ({ entries: (opts?.filter?.labels ? opts.filter.labels["paseo.parent-agent-id"] === agent.id ? [worker] : [] : [agent, worker, other]).map(agent => ({ agent })), pageInfo: {} }),
+  } } };
+  const handlers = new Map<unknown, (input: any, context: any) => Promise<any>>();
+  const hooks = new Map<string, (input: any, context: any) => Promise<any>>();
+  const cleanup = contribute({
+    handle(contract: unknown, handler: (input: any, context: any) => Promise<any>) { handlers.set(contract, handler); },
+    addHook(name: string, handler: (input: any, context: any) => Promise<any>) { hooks.set(name, handler); },
+  } as unknown as PluginServerContext);
+  const control = handlers.get(missionControlRpc)!;
+  const lifecycle = handlers.get(workLifecycleRpc)!;
+  const input = { agentId: agent.id, workId: item.id };
+  const archive = { kind: "archive" };
+  try {
+    await assert.rejects(control({ ...input, action: "start", revision: 4 }, context), /blocked/);
+    await assert.rejects(control({ ...input, action: "reassess", reassessment: "Device connected" }, context), /revision/);
+    await assert.rejects(control({ ...input, action: "reassess", revision: 3, reassessment: "Device connected" }, context), /Review the current/);
+    await assert.rejects(control({ ...input, action: "reassess", revision: 4 }, context), /explicit description/);
+    const run = await control({ ...input, action: "reassess", revision: 4, reassessment: "Device connected" }, context);
+    assert.match(messages[0], /Device connected/);
+    assert.deepEqual(core(["checklist", "list", item.id], project), [blocked]);
+    await assert.rejects(control({ ...input, action: "reassess", revision: 4, reassessment: "Retry" }, context), /already running/);
+    await assert.rejects(lifecycle({ ...input, revision: 4, action: archive }, context), /Stop the Mission/);
+    const turn = { agent, turnId: "reassess-turn", outcome: { kind: "completed" } };
+    await hooks.get("agent.turn.before")!(turn, context);
+    await hooks.get("agent.turn.after")!(turn, context);
+    assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
+    assert.equal(messages.length, 1);
+    assert.equal(run.status, "running");
+    await assert.rejects(lifecycle({ ...input, revision: 4, action: archive }, context), /Stop the Mission/);
+    worker.status = "idle";
+    change(["checklist", "update", item.id, JSON.stringify({ ...blocked, status: "completed", blocker: undefined, evidence: "Device connected" })], 4);
+    change(["acceptance", "record", item.id, "A2", "Automated passed"], 5);
+    change(["acceptance", "request-manual", item.id, "A1", '{"reason":"No device access","steps":"Open app","expected":"Page renders","prior_evidence":"Unit test"}'], 6);
+    await assert.rejects(control({ ...input, action: "start", revision: 7 }, context), /Waiting for user verification/);
+    await assert.rejects(lifecycle({ ...input, revision: 6, action: archive }, context), /revision changed/);
+    await assert.rejects(lifecycle({ ...input, revision: 7, action: { kind: "complete" } }, context), /missing acceptance/);
+    assert.equal(await lifecycle({ ...input, revision: 7, action: { kind: "manual", criterionId: "A1", result: "failed", observation: "Blank page" } }, context), 8);
+    assert.deepEqual(core(["acceptance", "show", item.id], project), { A2: "Automated passed" });
+    change(["acceptance", "request-manual", item.id, "A1", '{"reason":"Retest","steps":"Open app","expected":"Page renders","prior_evidence":"Unit test"}'], 8);
+    assert.equal(await lifecycle({ ...input, revision: 9, action: { kind: "manual", criterionId: "A1", result: "passed", observation: "-- Page rendered" } }, context), 10);
+    core(["artifact", "write", item.id, "brief", "Preserve brief"], project);
+    core(["artifact", "write", item.id, "plan", "Preserve plan"], project);
+    assert.equal(await lifecycle({ ...input, revision: 10, action: { kind: "complete" } }, context), 11);
+    const before = core(["work", "export", item.id], project) as any;
+    assert.equal(await lifecycle({ ...input, revision: 11, action: archive }, context), 12);
+    const after = core(["work", "export", item.id], project) as any;
+    assert.equal(after.work.status, "archived");
+    assert.deepEqual(after.work.mission, before.work.mission);
+    assert.deepEqual(after.work.checklist, before.work.checklist);
+    assert.equal(after.brief, before.brief);
+    assert.equal(after.plan, before.plan);
+    await assert.rejects(control({ ...input, action: "start", revision: 12 }, context), /active confirmed Mission/);
+    assert.equal(other.status, "running");
+  } finally {
+    await cleanup?.();
+  }
+});
+
 test("Deploy creates idle native sessions once and handoff reuses the orchestrator", async () => {
   const nodes = [
     { role: "orchestrator", provider: "opencode", model: "vendor/model", skills: ["implementation"] },
@@ -782,7 +877,11 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     if (failCollaboratorCreation && input.metadata[roleKey] === "librarian") throw new Error("Simulated collaborator creation failure");
     calls.push(input);
     const created = handle(`child-${calls.length}`, "implementation", input.metadata);
-    Object.assign((await created.refresh()).agent, { labels: { "paseo.parent-agent-id": input.parent.id } });
+    Object.assign((await created.refresh()).agent, {
+      labels: { "paseo.parent-agent-id": input.parent.id },
+      provider: input.metadata[roleConfigKey].provider,
+      model: input.metadata[roleConfigKey].model,
+    });
     createdByKey.set(input.idempotencyKey, created);
     return created;
   } } };
@@ -832,6 +931,11 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     assert.equal(worker.status, "idle");
     assert.deepEqual(result.structuredContent, { agentId: "child-2", role: "librarian" });
     assert.deepEqual(lead.metadata[deployedRolesKey], { librarian: "child-2" });
+    worker.model = "vendor/different";
+    const mismatched = await tool.execute({ role: "librarian", title: "Reference", assignment: "Review again" }, { ...context, agent: { id: "child-1" } } as unknown as Parameters<typeof tool.execute>[1]);
+    assert.equal(mismatched.isError, true);
+    worker.model = nodes[1].model;
+    assert.equal(messages.length, 2);
     context.paseo.agents.list = async () => ({ entries: [], pageInfo: {} });
     await assert.rejects(deploy({ agentId: "conductor", nodes, project: true, replace: true, expectedAgentId: "child-1" }, context), /Pause the Mission/);
     const old = handles.get("child-1");

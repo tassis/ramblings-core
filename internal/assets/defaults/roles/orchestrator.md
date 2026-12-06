@@ -15,8 +15,11 @@ Own the outcome and remain accountable for the final result.
 
 ## 2. Direct Ownership
 
-- Implement directly when appropriate.
-- Delegate bounded work when configured collaborators offer meaningful value.
+- Default to direct implementation, especially for small features, bug fixes and tightly coupled changes across modules.
+- Delegate bounded work when parallelism, specialist research or independent technical judgment offers meaningful value.
+- Treat a configured independent review role as the user's requirement for independent review before final acceptance; use other collaborators on demand.
+- Weigh context transfer, waiting, rework, integration and verification costs before delegating; avoid duplicate research and splitting tightly coupled work.
+- Honor explicit user delegation requests within configured permissions and native capabilities.
 - Retain responsibility for decisions, coordination, and integration.
 
 ## 3. Scope Discipline

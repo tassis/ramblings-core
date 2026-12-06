@@ -45,6 +45,8 @@ takes a work ID; no implicit current item exists.
 | `checklist list` | work ID |
 | `acceptance record` | work ID, criterion ID, evidence |
 | `acceptance clear` | work ID, criterion ID |
+| `acceptance request-manual` | work ID, criterion ID, check JSON (`reason`, `steps`, `expected`, `prior_evidence`) |
+| `acceptance submit-manual` | work ID, criterion ID, `passed` or `failed`, user observation |
 | `acceptance show` | work ID |
 | `artifact show` | work ID, `brief` or `plan` |
 | `artifact write` | work ID, `brief` or `plan`, Markdown text |

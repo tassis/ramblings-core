@@ -102,6 +102,16 @@ func newAcceptanceCommand() *cobra.Command {
 			return i.SetEvidence(a[0], a[1])
 		}),
 		trackingUpdate("clear <work-id> <criterion-id>", "Clear acceptance evidence", 2, func(i *work.Item, a []string) error { return i.SetEvidence(a[0], "") }),
+		trackingUpdate("request-manual <work-id> <criterion-id> <check-json>", "Request user verification", 3, func(i *work.Item, a []string) error {
+			var check work.ManualCheck
+			if err := decodeArgument(a[1], &check); err != nil {
+				return err
+			}
+			return i.RequestManualCheck(a[0], check)
+		}),
+		trackingUpdate("submit-manual <work-id> <criterion-id> <passed|failed> <observation>", "Record an explicit user verification result", 4, func(i *work.Item, a []string) error {
+			return i.SubmitManualCheck(a[0], a[1], a[2])
+		}),
 	)
 	return group
 }

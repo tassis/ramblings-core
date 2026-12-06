@@ -35,10 +35,11 @@ export const missionControlRpc = defineRpc({
   name: "mission.control",
   input: z.object({
     agentId: z.string(),
-    action: z.enum(["start", "pause", "cancel", "recover", "cleanup"]),
+    action: z.enum(["start", "reassess", "pause", "cancel", "recover", "cleanup"]),
     workId: z.string().optional(),
     revision: z.number().int().positive().optional(),
     runId: z.string().optional(),
+    reassessment: z.string().trim().min(1).optional(),
   }),
   output: missionRunSchema,
 });
@@ -49,8 +50,22 @@ export const workBindRpc = defineRpc({
 });
 export const missionHandoffRpc = defineRpc({
   name: "mission.handoff",
-  input: z.object({ agentId: z.string(), workId: z.string(), revision: z.number().int().positive() }),
+  input: z.object({ agentId: z.string(), workId: z.string(), revision: z.number().int().positive(), reassessment: z.string().trim().min(1).optional() }),
   output: z.string(),
+});
+export const workLifecycleRpc = defineRpc({
+  name: "work.lifecycle",
+  input: z.object({
+    agentId: z.string(),
+    workId: z.uuid(),
+    revision: z.number().int().positive(),
+    action: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("archive") }),
+      z.object({ kind: z.literal("complete") }),
+      z.object({ kind: z.literal("manual"), criterionId: z.string().min(1), result: z.enum(["passed", "failed"]), observation: z.string().trim().min(1) }),
+    ]),
+  }),
+  output: z.number().int().positive(),
 });
 export const missionConfirmRpc = defineRpc({
   name: "mission.confirm",
@@ -252,6 +267,10 @@ export const workSchema = z.object({
         .optional(),
       proposal: objectiveSchema.optional(),
       evidence: z.record(z.string(), z.string()).optional(),
+      manual_checks: z.record(z.string(), z.object({
+        reason: z.string(), steps: z.string(), expected: z.string(), prior_evidence: z.string(),
+        status: z.enum(["pending", "passed", "failed"]), observation: z.string().optional(),
+      })).optional(),
     })
     .optional(),
   checklist: z

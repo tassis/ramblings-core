@@ -267,7 +267,10 @@ bind the Work Item discussed in chat, review and confirm the proposal, and
 choose **Start Mission with Orchestrator**. This user action creates a native
 Orchestrator child with the configured team role, model, skills and the same
 Work Item, or reuses the idle Orchestrator created by **Deploy**, and starts
-its Mission. Deploy is optional and creates the team in an independent
+its Mission. Ordinary Mission start creates only the Orchestrator; configured
+collaborators are available on demand, with suitable existing sessions reused.
+Choose **Deploy team** explicitly if you want all configured roles staged in advance.
+Deploy is optional and creates the team in an independent
 Implementation workspace without sending prompts. **Deploy new team**
 creates a fresh workspace after the old Mission is paused (or settled) and
 its team is quiescent. All new roles are created without prompts before

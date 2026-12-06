@@ -6,6 +6,6 @@
   },
   "orchestrator": {
     "role": "orchestrator",
-    "skills": ["planning", "implementation", "verification", "objective-alignment"]
+    "skills": ["planning", "implementation", "delegation", "verification", "objective-alignment"]
   }
 }

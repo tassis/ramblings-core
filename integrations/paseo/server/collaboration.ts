@@ -1,7 +1,8 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { deployedRolesKey, retiredExecutionKey, projectTeamKey, roleKey, roleConfigKey, missionRunKey, missionRunSchema, nodeSchema, type RoleNode } from "../shared/contract";
-import { readProjectTeam, readTeam, roleNode } from "./core";
+import { readProjectTeam, readTeam, roleNode, showWork } from "./core";
+import { workKey } from "../shared/contract";
 import { checkPrimaryPolicy, checkWorkerPolicy, matchesNativeWorkerOptions } from "./permissions";
 import { teamKey, teamSerial, teamStopping } from "./team-stop";
 
@@ -25,6 +26,9 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
         if (!current || current.archivedAt || (parentRole !== "orchestrator" && parentRole !== "conductor"))
           throw new Error("Select a Ramblings Conductor or Orchestrator role first");
         if (current.metadata?.[retiredExecutionKey]) throw new Error("This execution was replaced; use the current Orchestrator");
+        const workId = current.metadata?.[workKey];
+        if (parentRole === "orchestrator" && typeof workId === "string" && ["archived", "completed"].includes(showWork(current.cwd, workId).status))
+          throw new Error("Work Item is closed");
         const primary = nodeSchema.safeParse(current.metadata?.[roleConfigKey]).data;
         if (primary) await checkPrimaryPolicy(primary, current.cwd, paseo);
         if (role === "orchestrator" || role === "conductor")
@@ -62,6 +66,8 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
               candidate.workspaceId === current.workspaceId &&
               candidate.cwd === current.cwd &&
               candidate.labels?.["paseo.parent-agent-id"] === current.id &&
+              candidate.metadata?.[roleKey] === role &&
+              candidate.provider === node.provider && candidate.model === node.model &&
               (candidate.metadata?.[projectTeamKey] ?? null) === (projectTeam ?? null) &&
               matchesNativeWorkerOptions(expectedOptions, candidate.options) &&
               (!node.modeId || candidate.currentModeId === node.modeId) &&
@@ -125,6 +131,9 @@ export function createCollaboratorFollowupTool(advertisedTeam: RoleNode[]) {
           throw new Error("Select one of your own configured collaborators");
         if (parentRole === "conductor" && !["explorer", "librarian", "oracle"].includes(role))
           throw new Error("Conductor may only consult advisory roles");
+        const workId = parent.metadata?.[workKey];
+        if (parentRole === "orchestrator" && typeof workId === "string" && ["archived", "completed"].includes(showWork(parent.cwd, workId).status))
+          throw new Error("Work Item is closed");
         const primary = nodeSchema.safeParse(parent.metadata?.[roleConfigKey]).data;
         if (primary) await checkPrimaryPolicy(primary, parent.cwd, paseo);
         const selected = parent.metadata?.[projectTeamKey];
@@ -134,6 +143,7 @@ export function createCollaboratorFollowupTool(advertisedTeam: RoleNode[]) {
         const options = await checkWorkerPolicy(node, parent.cwd, paseo);
         if (JSON.stringify(node) !== JSON.stringify(advertisedTeam.find(member => member.role === role)) ||
           JSON.stringify(node) !== JSON.stringify(child.metadata?.[roleConfigKey]) ||
+          child.provider !== node.provider || child.model !== node.model ||
           (child.metadata?.[projectTeamKey] ?? null) !== (selected ?? null) ||
           (node.modeId && child.currentModeId !== node.modeId) || !matchesNativeWorkerOptions(options, child.options))
           throw new Error("Collaborator configuration changed; create a new session");
