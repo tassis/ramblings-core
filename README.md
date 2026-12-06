@@ -1,79 +1,167 @@
-# ramblings-core
+# Ramblings
 
-`ramblings-core` is a focused workflow core for OpenCode V2 (tested on 2.4.2).
+Ramblings is a portable toolkit for agent roles, working methods, and objective-aligned work tracking.
 
-It owns the compact execution spine:
+The standalone Go core provides shared content and file-backed work items through a CLI. Harness-specific integrations own role activation, collaboration, model configuration, and permissions.
 
-- brainstorming
-- briefing
-- planning
-- execution
-- handoff/resume continuity
-- archive hygiene
+The standalone Linux CLI and native role integrations are available from
+this checkout. Linux amd64 is the currently verified native platform.
+Release builds target Linux, macOS and Windows on amd64 and arm64. Native
+installer smoke checks on macOS and Windows are configured in release CI;
+cross-compilation alone is not a claim of native support. The legacy
+OpenCode plugin remains available on `main`.
 
-It also defines a core verification policy: work only advances when completion is backed by observable evidence.
+## Install from a release
 
-Detailed review methods, testing strategies, readiness/reporting packs, investigation/debug workflows, and other specialized postures are intentionally **out of scope** for this package and are expected to live in follow-on workflow packs.
+Use the [GitHub Releases](https://github.com/tassis/ramblings-core/releases)
+page. The Core binary and native integration source share a release tag
+such as `v0.1.0`. No Go installation is needed. A tag becomes usable here
+after its release assets have been published by the maintainer.
 
-## Canonical default lifecycle
+On Linux or macOS, download `install.sh` and `SHA256SUMS` from the same
+release into an empty directory. In Bash, verify the installer before
+executing it:
 
-The default `ramblings-core` lifecycle is:
+```sh
+grep -E '^[a-fA-F0-9]{64}  install\.sh$' SHA256SUMS > installer.sha256
+test "$(wc -l < installer.sha256)" -eq 1 &&
+  { if command -v sha256sum >/dev/null; then sha256sum -c installer.sha256; else shasum -a 256 -c installer.sha256; fi; } &&
+  bash install.sh --version v0.1.0
+```
 
-1. brainstorm (`office-hours`)
-2. brief (`write-brief`)
-3. plan (`write-plan`)
-4. execute (`start-work`)
-5. handoff / resume (`handoff`, `resume-from-handoff`)
-6. archive (`archive`)
+On Windows, download `install.ps1` and `SHA256SUMS` from the same release
+into an empty directory. In PowerShell:
 
-`handoff`, `resume-from-handoff`, and `archive` are first-class, canonical steps in the public default lifecycle.
+```powershell
+$line = @(Get-Content SHA256SUMS | Where-Object { $_ -cmatch '^[a-fA-F0-9]{64}  install\.ps1$' })
+if ($line.Count -ne 1 -or (Get-FileHash install.ps1).Hash -ne $line[0].Substring(0,64)) { throw 'Installer checksum mismatch' }
+.\install.ps1 -Version v0.1.0
+```
 
-Execution is checklist-driven: runtime work assumes an existing `.ramblings/checklists/` artifact in addition to a plan. The conductor is responsible for drafting/normalizing that checklist before execution begins; the orchestrator then operationalizes it as live execution state. Checklist artifacts should stay compact: optional task fields are omitted when they do not carry current-state information.
+Follow your existing PowerShell execution policy; the installer does not
+change it. Both installers verify the selected platform's binary against
+the release checksum and run its version check before replacing the user-local
+executable. Use `latest` (the default) for the latest stable release or
+specify a release tag explicitly. Re-run the same installer with the
+desired tag to update. The default install location is `~/.local/bin`
+on Linux/macOS or `%LOCALAPPDATA%\Ramblings\bin` on Windows; override with
+`--bin-dir` or `-BinDir`. Set PATH manually or point `RAMBLINGS_BIN` at the
+absolute executable on the host that runs each integration. The installer
+does not change PATH, shell profiles, permissions or user configuration.
 
-## Package identity
+Core-only is the default. To select integrations explicitly, add, for example:
 
-- Package name: `ramblings-core`
-- Entry plugin: `plugin/ramblings-plugin.ts`
-- Core command set:
-  - `office-hours`
-  - `write-brief`
-  - `write-plan`
-  - `start-work`
-  - `handoff`
-  - `resume-from-handoff`
-  - `archive`
-  - `create-integration` (authoring helper for extension-pack drafting)
-- Primary agents: `@conductor` (discussion/planning) and `@orchestrator` (execution)
+| Host | Bash arguments | PowerShell arguments |
+|---|---|---|
+| Paseo | `--integration paseo` | `-Integration paseo` |
+| OpenCode | `--integration opencode` | `-Integration opencode` |
+| OMP | `--integration omp` | `-Integration omp` |
 
-Agent models and per-role delegation policy are configured explicitly in `~/.config/opencode/ramblings.config.json` (or `$XDG_CONFIG_HOME/opencode/ramblings.config.json`). All five built-in agents require direct model entries; there is no implicit model or routing fallback. The plugin compiles one immutable policy at startup: agents receive their configured models, deny-by-default permissions, implementation edit/shell boundaries, and route reminders. See the install notes for V2 configuration precedence. Before the lifecycle adapter lands, Paseo-routed native task/direct product-edit paths are denied and the primary is instructed to record a blocker. See [`docs/install.md`](docs/install.md) for the canonical schema.
-- Skills path: `/skills` in this repository
+Repeat `--integration` on Bash, or pass an array (`-Integration paseo,omp`)
+in PowerShell to select more than one. Only select installed hosts. Paseo
+requires a running local daemon, the Paseo CLI, Git and globally enabled plugins;
+Bash additionally needs `jq` for Paseo. OpenCode requires npm for its locked
+runtime dependencies. Bash needs `unzip` for OpenCode/OMP. The installers
+do not install harnesses or enable trusted-code plugins. OpenCode and OMP
+receive versioned local packages and explicit activation instructions;
+Paseo installs or updates the matching Git tag and preserves installation ID.
+It verifies the plugin is running at the commit resolved from that tag.
+When upgrading, select your existing integration again to keep it compatible.
+Existing user configuration, Work Items and native sessions remain in place.
+If a selected integration fails after the Core was installed, the installer
+reports that partial result. Resolve the stated host prerequisite and retry;
+the Paseo Setup panel blocks dependent functions until versions match.
 
-## What is in scope
+See [release preparation](docs/release.md) for verification and publication.
 
-- Brainstorming, briefing, planning, execution, continuation, and archive mechanics.
-- Project-root `.ramblings/` artifacts as durable state.
-- Minimal helper tools required for `start-work` state operations.
-- Authoring assistance for extension pack authors through `ramblings-integration-creator`.
-- No execution entrypoint without checklist state: the checklist is the executable current-state source, while plans remain semantic instructions and risk guidance. Empty optional checklist fields should not be serialized as `null` placeholders.
+## Install from this checkout
 
-## What is not in scope
+Build and install the standalone binary:
 
-- `ready-check`, review, challenge, grill, careful, investigate, triage, retro, prototype, testing-strategy, and similar specialized workflow packs.
-- Mandatory ideology (no mandatory TDD, no mandatory careful mode, no mandatory review posture).
-- Compatibility or fallback aliases for removed command/agent/skill surfaces.
-- Turn-key extension runtime/registry behavior (extension packs remain optional and are never required for core workflow use).
+```sh
+go install ./cmd/ramblings
+ramblings version
+```
 
-These specialized workflows can be added later as separate packages that compose with `ramblings-core`.
+Ensure `GOBIN` (or `$(go env GOPATH)/bin` when unset) is on your PATH.
+The binary contains the default roles and skills and needs no source checkout.
+Install only the native integration you use, following its README below.
+The integrations can be packed using `npm pack` in their respective directories.
+Keep the complete integration package together when installing it locally.
 
-## Install
+Existing legacy Ramblings records are not automatically migrated. Keep them
+as historical records and disable the legacy integration before activating
+the new role configuration.
 
-See [`docs/install.md`](docs/install.md) for install examples and plugin wiring.
+## Development
 
-## Learn more
+Requires Go 1.24 or later.
 
-- [`docs/install.md`](docs/install.md): installation and plugin behavior.
-- [`docs/commands.md`](docs/commands.md): command-level usage.
-- [`docs/skills.md`](docs/skills.md): routing map for core skills.
-- [`docs/architecture.md`](docs/architecture.md): execution boundary and runtime contract.
-- [`docs/removal-notes.md`](docs/removal-notes.md): removed/non-core surface rationale.
-- [`docs/migration-single-agent-first.md`](docs/migration-single-agent-first.md): single-agent-first migration notes.
+```sh
+go test ./...
+go run ./cmd/ramblings help
+go run ./cmd/ramblings version
+```
+
+## Shared assets
+
+```sh
+go run ./cmd/ramblings role list --json
+go run ./cmd/ramblings role show conductor
+go run ./cmd/ramblings skill list --json
+go run ./cmd/ramblings skill path brainstorming --json
+```
+
+Built-in Markdown assets are embedded in the binary. User overrides live in
+`~/.config/ramblings/roles` and `~/.config/ramblings/skills`; trusted project
+overrides live in `.ramblings/roles` and `.ramblings/skills`. Pass
+`--project <directory> --trust-project` to opt into project content.
+`path` materializes a complete asset in a content-addressed local cache.
+
+Role definitions use Markdown with YAML frontmatter (`name`, `description`),
+followed by responsibilities and behavioral principles. Existing plain Markdown
+custom roles are also accepted. Integration presets select roles and skills;
+roles themselves do not bind models, tools, or harnesses.
+
+## Work items
+
+```sh
+ramblings project resolve --json
+ramblings work create "Example" --json
+ramblings work list --json
+ramblings work show <work-id> --json
+```
+
+Use `--project <directory>` to select a project or `--project-id <id>` for
+an existing project identity. Linked Git worktrees share an identity; separate
+clones do not. Non-Git projects use the selected directory as their root.
+Work records live in `~/.local/state/ramblings/projects/<project-id>/<work-id>/work.json`
+(or the XDG state directory). Mutations use a per-item lock and revision checks.
+If a process crashes leaving `.write.lock`, confirm no writer is running before
+removing that empty lock directory manually. Never remove a live writer's lock.
+
+Tracked work uses explicit revisions (from `work show`) for structured updates:
+
+```sh
+ramblings mission propose <work-id> '{"objective":"Deliver feature","acceptance":[{"id":"A1","text":"Tests pass"}]}' --revision 1
+ramblings mission confirm <work-id> --revision 2
+ramblings checklist add <work-id> '{"id":"T1","title":"Implement","status":"pending"}' --revision 3
+ramblings checklist update <work-id> '{"id":"T1","title":"Implement","status":"completed","evidence":"Tests passed"}' --revision 4
+ramblings acceptance record <work-id> A1 "Tests passed" --revision 5
+ramblings work complete <work-id> --revision 6
+```
+
+`mission confirm` records confirmation; only the user or an authorized caller
+should confirm agreed objectives. A new confirmed revision clears prior acceptance
+evidence. Checklist updates replace the specified task. Optional `artifact write
+<work-id> brief|plan <markdown>` writes a separate document under the item lock;
+documents do not advance the structured snapshot revision.
+`work export <work-id> --json` returns a copy of the snapshot and existing documents.
+
+See [CLI contract](docs/cli.md) and [storage semantics](docs/storage.md).
+
+For contributors, see [architecture](docs/architecture.md) and
+[development and maintenance policy](docs/policy.md).
+
+Integrations: [OpenCode](integrations/opencode/README.md),
+[OMP](integrations/omp/README.md) and [Paseo](integrations/paseo/README.md).

@@ -1,2 +1,14 @@
 node_modules
-.ramblings
+.ramblings/*
+!.ramblings/presets/
+.ramblings/presets/*
+!.ramblings/presets/paseo/
+.ramblings/presets/paseo/*
+!.ramblings/presets/paseo/team.json
+!.ramblings/presets/paseo/teams/
+.ramblings/presets/paseo/teams/*
+!.ramblings/presets/paseo/teams/*.json
+/ramblings
+/ramblings.exe
+/bin/
+/dist/
