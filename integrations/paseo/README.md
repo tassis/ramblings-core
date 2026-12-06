@@ -59,11 +59,14 @@ paseo plugin install git:tassis/ramblings-core:integrations/paseo --ref rewrite/
   and deployed through the workbench. Agent creation validates explicit
   team bindings against the actual project. Repository
   files do not automatically activate role or permission settings.
-- Select Conductor in a **new** agent composer to keep the user's chosen
-  model. Selecting Conductor with OpenCode or OMP automatically
-  prepares/selects the managed Primary provider. OpenCode uses Plan mode
-  and OMP uses Always Ask. Ordinary creation with Conductor metadata for these
-  harnesses is rejected. Pi Conductor is not yet supported because direct
+- Select a managed Conductor provider and model in a **new** agent composer;
+  Conductor is inferred unless a role was explicitly selected. Switching to
+  a native provider clears the inferred role. To start without a role after
+  choosing None, select a native provider. Worker profiles never infer a role.
+  Selecting Conductor with a native OpenCode or OMP model keeps the draft
+  provider and model; creation resolves the managed Primary profile and
+  verifies model availability before applying OpenCode Plan or OMP Always Ask.
+  Pi Conductor is not yet supported because direct
   Ramblings tool exposure is unverified; Pi remains available for workers.
   Paseo 0.19.1 does not pass Pi's MCP `exposure` or `toolExposure` options
   through its provider configuration. With Pi 1.8.0 the injected server
@@ -76,6 +79,15 @@ paseo plugin install git:tassis/ramblings-core:integrations/paseo --ref rewrite/
   its provider, model or skills. Selecting an execution/collaborator role
   sets the configured provider and model before role metadata is saved. The creation hook
   rejects a mismatch rather than silently changing the selected model.
+
+  Paseo 0.19.1 does not expose a provider profile option that hides it from
+  the model menu while retaining launch and history access. Its Paseo tool
+  catalog restrictions are provider-scoped, so the shared Primary and Worker
+  profiles remain available. Ramblings does not automatically delete profiles:
+  the public SDK does not establish that every persisted session, team,
+  preset, schedule and in-flight creation has stopped referring to a profile.
+  A hidden-but-launchable profile or agent-scoped tool catalog policy would
+  allow a future integration to reduce the menu further.
 - The role and working methods are appended at session open, without changing
   the visible user prompt. The instruction preview shows the same generated
   content. Ordinary agents without an explicit role remain unaffected.

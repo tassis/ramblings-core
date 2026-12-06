@@ -26,6 +26,7 @@ import {
 } from "../server/core";
 import {
   roleKey,
+  roleOptOutKey,
   roleConfigKey,
   workKey,
   projectTeamKey,
@@ -350,11 +351,20 @@ test("open hooks activate only explicit role metadata", async () => {
   );
   const primaryContext = { paseo: {
     config: { get: async () => ({ config: { providers: { "ramblings-opencode-primary": { extends: "opencode", paseoTools: { disabledTools: primaryDisabledTools } } } } }) },
-    providers: { snapshot: async () => ({ entries: [{ provider: "ramblings-opencode-primary", status: "ready", enabled: true }] }) },
+    providers: {
+      snapshot: async () => ({ entries: [{ provider: "ramblings-opencode-primary", status: "ready", enabled: true }] }),
+      listModels: async () => ({ models: [{ id: "user-selected-model" }] }),
+    },
   } };
+  const converted = await create({ request: {
+    metadata: selected.metadata, config: { cwd: project, provider: "opencode", model: "user-selected-model", thinkingOptionId: "high" },
+  } }, primaryContext);
+  assert.equal(converted.config.provider, "ramblings-opencode-primary");
+  assert.equal(converted.config.model, "user-selected-model");
+  assert.equal(converted.config.thinkingOptionId, "high");
   await assert.rejects(create({ request: {
-    metadata: selected.metadata, config: { cwd: project, provider: "opencode", model: "user-selected-model" },
-  } }), /managed Primary provider/);
+    metadata: selected.metadata, config: { cwd: project, provider: "opencode", model: "unavailable" },
+  } }, primaryContext), /unavailable on the managed Conductor provider/);
   const freelySelected = await create({
       request: {
         metadata: selected.metadata,
@@ -365,6 +375,24 @@ test("open hooks activate only explicit role metadata", async () => {
   assert.equal(freelySelected.config.modeId, "plan");
   assert.equal(freelySelected.config.providerOptions.permission.edit, "deny");
   assert.equal(freelySelected.config.providerOptions.permission.bash, "deny");
+  const inferred = await create({
+    request: {
+      metadata: {},
+      config: { cwd: project, provider: "ramblings-opencode-primary", model: "user-selected-model", modeId: "build" },
+    },
+  }, primaryContext);
+  assert.equal(inferred.metadata[roleKey], "conductor");
+  assert.equal(inferred.config.model, "user-selected-model");
+  assert.equal(inferred.config.modeId, "plan");
+  assert.deepEqual(inferred.config.providerOptions, freelySelected.config.providerOptions);
+  await assert.rejects(create({
+    request: { metadata: { [roleOptOutKey]: true }, config: inferred.config },
+  }, primaryContext), /Choose a native provider/);
+  for (const provider of ["opencode", "ramblings-opencode-worker"]) {
+    assert.equal(await create({
+      request: { metadata: {}, config: { cwd: project, provider, model: "user-selected-model" } },
+    }), undefined);
+  }
   const managed = await open({ request: { ...selected, provider: "ramblings-opencode-primary", reason: "create", metadata: freelySelected.metadata } }, primaryContext);
   assert.ok(managed.tools.some((tool: any) => tool.name === "ramblings_draft_work"));
   assert.ok(managed.tools.some((tool: any) => tool.name === "ramblings_create_collaborator"));
@@ -372,14 +400,20 @@ test("open hooks activate only explicit role metadata", async () => {
     const provider = `ramblings-${base}-primary`;
     const context = { paseo: {
       config: { get: async () => ({ config: { providers: { [provider]: { extends: base, paseoTools: { disabledTools: primaryDisabledTools } } } } }) },
-      providers: { snapshot: async () => ({ entries: [{ provider, status: "ready", enabled: true, launchWrap: true }] }) },
+      providers: {
+        snapshot: async () => ({ entries: [{ provider, status: "ready", enabled: true, launchWrap: true }] }),
+        listModels: async () => ({ models: [{ id: "local/model" }] }),
+      },
     } };
-    await assert.rejects(create({ request: { metadata: selected.metadata, config: { cwd: project, provider: base, model: "local/model" } } }), /managed Primary provider/);
     if (base === "pi") {
+      await assert.rejects(create({ request: { metadata: selected.metadata, config: { cwd: project, provider: base, model: "local/model" } } }), /Pi Conductor is not yet supported/);
       await assert.rejects(create({ request: { metadata: selected.metadata, config: { cwd: project, provider, model: "local/model" } } }, context), /verified direct exposure/);
       continue;
     }
     const created = await create({ request: { metadata: selected.metadata, config: { cwd: project, provider, model: "local/model" } } }, context);
+    const converted = await create({ request: { metadata: selected.metadata, config: { cwd: project, provider: base, model: "local/model" } } }, context);
+    assert.equal(converted.config.provider, provider);
+    assert.equal(converted.config.model, "local/model");
     assert.equal(created.config.modeId, base === "omp" ? "ask" : undefined);
     const opened = await open({ request: { ...selected, provider, reason: "create", metadata: created.metadata } }, context);
     assert.ok(opened.wrap?.length);

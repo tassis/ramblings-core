@@ -11,24 +11,27 @@ import { Select } from "@getpaseo/plugin/client/ui";
 import {
   teamRpc,
   roleKey,
+  roleOptOutKey,
+  isManagedPrimary,
   workKey,
   supportedProviders,
   projectTeamKey,
-  preparePrimaryProviderRpc,
 } from "./shared/contract";
 import { TeamPanel } from "./client/panel";
 
 function RolePicker({ theme, host }: PluginComposerItemProps) {
   const composer = useComposer();
   const rpc = useRpc(teamRpc);
-  const rpcPreparePrimary = useRpc(preparePrimaryProviderRpc);
   const team = useQuery({
     queryKey: ["ramblings-team", host.id],
     queryFn: () => rpc({}),
   });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const current = composer.agent.metadata[roleKey];
+  const explicit = composer.agent.metadata[roleKey];
+  const managedPrimary = isManagedPrimary(composer.agent.provider);
+  const optedOut = composer.agent.metadata[roleOptOutKey] === true;
+  const current = explicit ?? (composer.context !== "agent" && managedPrimary && !optedOut ? "conductor" : undefined);
   if (composer.context === "agent")
     return typeof current === "string" ? (
       <Text style={{ color: theme.colors.foregroundMuted }}>
@@ -46,7 +49,7 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
         disabled={busy}
         options={[
           { value: "none", label: "None" },
-          { value: "conductor", label: "Conductor", description: "Discussion and Mission drafting with managed role access" },
+          { value: "conductor", label: "Conductor", description: "Discussion and Mission drafting; OpenCode starts in Plan, OMP in Always Ask" },
           ...nodes.map((n) => ({
             value: n.role,
             label: n.role,
@@ -58,25 +61,18 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
           setError("");
           try {
             if (value === "none") {
-              await composer.setMetadata({ [roleKey]: null, [workKey]: null, [projectTeamKey]: null });
+              await composer.setMetadata({ [roleKey]: null, [roleOptOutKey]: managedPrimary ? true : null, [workKey]: null, [projectTeamKey]: null });
               return;
             }
             if (value === "conductor") {
               const provider = composer.agent.provider;
               const base = provider?.replace(/^ramblings-(opencode|omp|pi)-(worker|primary)$/, "$1");
               if (base === "pi") throw new Error("Pi Conductor is not yet supported: direct Ramblings tool exposure is unverified. Pi remains available for workers.");
-              if (base === "opencode" || base === "omp") {
-                const model = composer.agent.model;
-                const primary = await rpcPreparePrimary({ provider: base });
-                if (provider !== primary) {
-                  await composer.setProvider(primary);
-                  if (model) await composer.setModel(model);
-                }
-                await composer.setMode(base === "opencode" ? "plan" : "ask");
-              } else if (!provider || (!supportedProviders.includes(provider) && !/^ramblings-(codex|omp|pi|claude)-primary$/.test(provider)))
+              if (!provider || (!supportedProviders.includes(provider) && !isManagedPrimary(provider)))
                 throw new Error("Choose a supported provider for Conductor first");
               await composer.setMetadata({
                 [roleKey]: "conductor",
+                [roleOptOutKey]: null,
                 [workKey]: null,
                 [projectTeamKey]: null,
               });
@@ -90,6 +86,7 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
             await composer.setModel(node.model);
             await composer.setMetadata({
               [roleKey]: node.role,
+              [roleOptOutKey]: null,
               [projectTeamKey]: null,
             });
           } catch (e) {
@@ -99,6 +96,9 @@ function RolePicker({ theme, host }: PluginComposerItemProps) {
           }
         }}
       />
+      {managedPrimary && optedOut && !explicit ? (
+        <Text style={{ color: theme.colors.foregroundMuted }}>Choose a native provider to start without a Ramblings role.</Text>
+      ) : null}
       {error ? (
         <Text style={{ color: theme.colors.foreground }}>{error}</Text>
       ) : null}

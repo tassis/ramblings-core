@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const roleKey = "ramblings-paseo.role";
+export const roleOptOutKey = "ramblings-paseo.role-opt-out";
 export const workKey = "ramblings-paseo.work";
 export const roleConfigKey = "ramblings-paseo.role-config";
 export const projectTeamKey = "ramblings-paseo.project-team";
@@ -62,6 +63,9 @@ export const missionConfirmRpc = defineRpc({
 });
 // These providers use native/direct prompt delivery. ACP is not supported.
 export const supportedProviders = ["claude", "codex", "opencode", "pi", "omp"];
+export function isManagedPrimary(provider: string | null | undefined) {
+  return supportedProviders.some(base => provider === `ramblings-${base}-primary`);
+}
 export const permissionPolicySchema = z.enum(["native", "managed-orchestration", "approval-gated", "known-tool-read-only", "known-tool-workspace-write", "restricted-read-only", "restricted-workspace-write", "isolated-read-only", "isolated-workspace-write"]);
 export const primaryDisabledTools = [
   "create_agent", "send_agent_prompt", "cancel_agent", "archive_agent", "kill_agent",

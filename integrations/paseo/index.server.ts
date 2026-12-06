@@ -6,6 +6,8 @@ import { createCollaborationTool, createCollaboratorFollowupTool } from "./serve
 import { checkPrimaryPolicy, checkWorkerPolicy, findWorkerSnapshot, matchesNativeWorkerOptions, nativeWorkerOptions, openCodeKnownOptions, requireExplicitWorkerPolicy, roleLaunchWrap } from "./server/permissions";
 import {
   roleKey,
+  roleOptOutKey,
+  isManagedPrimary,
   roleConfigKey,
   nodeSchema,
   workKey,
@@ -50,7 +52,40 @@ import {
 
 export default function contribute(server: PluginServerContext) {
   const missionExecution = registerMissionExecution(server);
-  server.handle(teamRpc, async () => ({ ...readTeamSnapshot(), ...readAssets() }));
+  const harnessLabels: Record<string, string> = { opencode: "OC", omp: "OMP", pi: "Pi", codex: "Codex", claude: "Claude" };
+  const profileLabel = (base: string, primary: boolean) => `${primary ? "Conductor" : "Worker"} · ${harnessLabels[base] ?? base}`;
+  let reconcileLabels: Promise<void> | undefined;
+  function reconcileManagedLabels(paseo: PaseoApi) {
+    if (!reconcileLabels) {
+      reconcileLabels = (async () => {
+        const { config } = await paseo.config.get();
+        const updates: Record<string, { label: string }> = {};
+        for (const base of supportedProviders) {
+          for (const kind of ["primary", "worker"] as const) {
+            const id = `ramblings-${base}-${kind}`;
+            const profile = config.providers[id];
+            const primary = kind === "primary";
+            const legacyLabel = `Ramblings ${base} ${primary ? "Primary" : "Worker"}`;
+            if (profile?.extends !== base || profile.label !== legacyLabel) continue;
+            const matchesPolicy = primary
+              ? profile.paseoTools?.enabled !== false && primaryDisabledTools.every(tool => profile.paseoTools?.disabledTools?.includes(tool))
+              : profile.paseoTools?.enabled === false;
+            if (matchesPolicy) updates[id] = { label: profileLabel(base, primary) };
+          }
+        }
+        if (Object.keys(updates).length) await paseo.config.patch({ providers: updates });
+      })().finally(() => { reconcileLabels = undefined; });
+    }
+    return reconcileLabels;
+  }
+  server.handle(teamRpc, async (_, { paseo }) => {
+    try {
+      await reconcileManagedLabels(paseo);
+    } catch (error) {
+      console.warn("Ramblings could not update managed provider labels", error);
+    }
+    return { ...readTeamSnapshot(), ...readAssets() };
+  });
   server.handle(saveTeamRpc, async ({ nodes }, { paseo }) => {
     return saveTeam(await prepareRoleAccess(nodes, readTeam(), paseo));
   });
@@ -68,7 +103,7 @@ export default function contribute(server: PluginServerContext) {
       if (!catalog.entries.some(entry => entry.provider === provider && entry.enabled && entry.status === "ready"))
         throw new Error("Selected base provider is unavailable");
       await paseo.config.patch({ providers: { [id]: {
-        extends: provider, label: `Ramblings ${provider} Primary`, paseoTools: { enabled: true, disabledTools: [...primaryDisabledTools] },
+        extends: provider, label: profileLabel(provider, true), paseoTools: { enabled: true, disabledTools: [...primaryDisabledTools] },
       } } });
     } else if (existing.extends !== provider || existing.paseoTools?.enabled === false ||
       !primaryDisabledTools.every(tool => existing.paseoTools?.disabledTools?.includes(tool))) {
@@ -88,7 +123,7 @@ export default function contribute(server: PluginServerContext) {
       const catalog = await paseo.providers.snapshot();
       if (!catalog.entries.some(entry => entry.provider === provider && entry.enabled && entry.status === "ready"))
         throw new Error("Selected provider is not available on this host");
-      await paseo.config.patch({ providers: { [id]: { extends: provider, label: `Ramblings ${provider} Worker`, paseoTools: { enabled: false } } } });
+      await paseo.config.patch({ providers: { [id]: { extends: provider, label: profileLabel(provider, false), paseoTools: { enabled: false } } } });
     }
     return id;
   }
@@ -159,10 +194,23 @@ export default function contribute(server: PluginServerContext) {
     return { text: instructions(roleNode(role, nodes), cwd, workId, nodes) };
   });
   server.addHook("agent.create.before", async ({ request }, context) => {
-    const role = request.metadata?.[roleKey];
+    const managedPrimary = isManagedPrimary(request.config.provider);
+    const explicit = request.metadata?.[roleKey];
+    if (managedPrimary && typeof explicit !== "string" && request.metadata?.[roleOptOutKey] === true)
+      throw new Error("Choose a native provider to start without a Ramblings role");
+    const role = typeof explicit === "string" ? explicit : managedPrimary ? "conductor" : undefined;
     if (typeof role !== "string") return;
-    if (role === "conductor" && ["opencode", "omp", "pi"].includes(request.config.provider))
-      throw new Error("Select the managed Primary provider for an OpenCode, OMP or Pi Conductor");
+    if (role === "conductor" && request.config.provider === "pi")
+      throw new Error("Pi Conductor is not yet supported; choose OpenCode or OMP");
+    if (role === "conductor" && ["opencode", "omp"].includes(request.config.provider)) {
+      const model = request.config.model;
+      if (!model) throw new Error("Select a model before starting a managed Conductor");
+      const provider = await preparePrimary(request.config.provider, context.paseo);
+      const catalog = await context.paseo.providers.listModels(provider, { cwd: request.config.cwd });
+      if (catalog.error || !catalog.models?.some(entry => entry.id === model && entry.isSelectable !== false))
+        throw new Error(`Selected model ${model} is unavailable on the managed Conductor provider; select it directly in the model menu`);
+      request = { ...request, config: { ...request.config, provider } };
+    }
     const projectTeam = request.metadata?.[projectTeamKey];
     const selectedTeam = projectTeam || role === "conductor"
       ? readProjectTeam(request.config.cwd)
@@ -206,7 +254,7 @@ export default function contribute(server: PluginServerContext) {
         ...(options || discussionOptions ? { providerOptions: options ?? discussionOptions } : {}),
         ...(options || node.permissionPolicy === "approval-gated" ? { toolPolicy: undefined, mcpServers: {} } : {}),
       },
-      metadata: { ...request.metadata, ...(role === "conductor" ? { [projectTeamKey]: selectedTeam?.overridden ? selectedTeam.id : null } : {}), [roleConfigKey]: node },
+      metadata: { ...request.metadata, [roleKey]: role, ...(role === "conductor" ? { [projectTeamKey]: selectedTeam?.overridden ? selectedTeam.id : null } : {}), [roleConfigKey]: node },
     };
   });
   server.addHook("agent.open.before", async ({ request }, context) => {
