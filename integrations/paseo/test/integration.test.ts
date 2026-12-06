@@ -1,7 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -44,6 +44,7 @@ import {
   teamHealthRpc,
   recoverRoleRpc,
   pendingDeploymentKey,
+  deploymentAttemptKey,
   deploymentNodesKey,
   abandonDeploymentRpc,
   deployedRolesKey,
@@ -145,6 +146,31 @@ test("Queue restart requires explicit resume and uncertain dispatch is never res
     const added = await rpc({ kind: "add", workId: item.id, fingerprint: reviewed.fingerprint });
     assert.equal(added.entries.length, 1);
     assert.equal(added.paused, undefined);
+    const first = added.entries[0];
+    const brokenCheckout = join(root, "broken-checkout");
+    mkdirSync(brokenCheckout);
+    writeFileSync(join(brokenCheckout, ".git"), "gitdir: missing\n");
+    saveMissionQueue(id, { ...added, entries: [{ ...first, cwd: brokenCheckout }] });
+    await runtime.reconcileQueues(context.paseo as any);
+    assert.equal(readMissionQueue(id).entries[0].status, "needs-review");
+    assert.match(readMissionQueue(id).entries[0].reason!, /Checkout unavailable/);
+    const second = { ...first, id: "second", workId: "second-work" };
+    const third = { ...first, id: "third", workId: "third-work" };
+    saveMissionQueue(id, { ...added, entries: [first, second, third] });
+    const expectedEntryIds = [first.id, second.id, third.id];
+    const entryIds = [third.id, first.id, second.id];
+    const reordered = await rpc({ kind: "reorder", expectedEntryIds, entryIds });
+    assert.deepEqual(reordered.entries.map((entry: any) => entry.id), entryIds);
+    assert.deepEqual(readMissionQueue(id).entries.map(entry => entry.id), entryIds);
+    await assert.rejects(rpc({ kind: "reorder", expectedEntryIds, entryIds }), /Queue changed/);
+    await assert.rejects(rpc({ kind: "reorder", expectedEntryIds: entryIds, entryIds: [first.id, first.id, second.id] }), /Invalid Queue order/);
+    saveMissionQueue(id, { ...reordered, entries: [{ ...third, status: "dispatching" }, first, second] });
+    await assert.rejects(rpc({ kind: "reorder", expectedEntryIds: entryIds, entryIds: expectedEntryIds }), /pending dispatch/);
+    await assert.rejects(rpc({ kind: "remove", entryId: third.id }), /pending dispatch/);
+    const removed = await rpc({ kind: "remove", entryId: second.id });
+    assert.deepEqual(removed.entries.map((entry: any) => entry.id), [third.id, first.id]);
+    await assert.rejects(rpc({ kind: "reorder", expectedEntryIds: entryIds, entryIds: expectedEntryIds }), /Queue changed/);
+    saveMissionQueue(id, added);
     runtime.cleanup();
     runtime = register();
     const restarted = await rpc({ kind: "read" });
@@ -282,6 +308,8 @@ test("Mission continuation requests another turn only for the active run", async
   try {
     Object.assign(agent, { provider: "opencode", model: "wrong" });
     metadata[roleConfigKey] = { role: "orchestrator", provider: "opencode", model: "expected", skills: [] };
+    saveTeam([metadata[roleConfigKey] as any]);
+    metadata[roleConfigKey] = roleNode("orchestrator");
     await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id }, context), /provider\/model/);
     Object.assign(agent, { model: "expected" });
     otherAgents.push({ agent: { ...agent, id: "other", metadata: {
@@ -978,7 +1006,7 @@ test("follow-up only reaches the caller's configured idle collaborator", async (
   assert.deepEqual(messages, [input.assignment]);
 });
 
-test("Conductor handoff requires the displayed confirmed revision and creates only the Orchestrator even with configured collaborators", async () => {
+test("Conductor handoff requires the displayed confirmed revision and verifies all idle roles before sending the first prompt", async () => {
   const nodes = [
     { role: "orchestrator", provider: "opencode", model: "vendor/model", skills: ["implementation"] },
     { role: "librarian", provider: "opencode", model: "vendor/model", modeId: "plan", permissionPolicy: "native" as const, skills: ["verification"] },
@@ -995,13 +1023,32 @@ test("Conductor handoff requires the displayed confirmed revision and creates on
   };
   const calls: any[] = [];
   const workspaceCalls: unknown[] = [];
-  const child = { id: "child", refresh: async () => ({ agent: { id: "child", cwd: project, status: "running", metadata: calls[0]?.metadata } }) };
+  const native = new Map<string, any>();
+  const handles = new Map<string, any>();
+  const sent: string[] = [];
+  const workspace = { id: "implementation", agents: { create: async (input: any) => {
+    calls.push(input);
+    const id = calls.length === 1 ? "child" : `child-${calls.length}`;
+    const config = input.metadata[roleConfigKey];
+    const snapshot = { id, cwd: project, workspaceId: "implementation", status: "idle", pendingPermissions: [],
+      provider: config.provider, model: config.model, currentModeId: config.modeId,
+      labels: { "paseo.parent-agent-id": id === "child" ? "parent" : "child" }, metadata: { ...input.metadata } };
+    native.set(id, snapshot);
+    const handle = { id, refresh: async () => ({ agent: snapshot }), queue: { list: async () => ({ held: false, items: [] }) },
+      setMetadata: async (patch: Record<string, unknown>) => Object.assign(snapshot.metadata, patch),
+      send: async (prompt: string) => { assert.equal(native.size, 2); sent.push(prompt); snapshot.status = "running"; } };
+    handles.set(id, handle);
+    return handle;
+  } } };
   const context = { paseo: {
-    agents: { ref: (id: string) => id === "child" ? child : parent, list: async () => ({ entries: [], pageInfo: {} }) },
+    agents: { ref: (id: string) => handles.get(id) ?? parent, list: async (options?: any) => ({
+      entries: [...native.values()].filter(agent => !options?.filter?.labels || agent.labels["paseo.parent-agent-id"] === options.filter.labels["paseo.parent-agent-id"]).map(agent => ({ agent })),
+      pageInfo: {},
+    }) },
     workspaces: { create: async (input: unknown) => {
       workspaceCalls.push(input);
-      return { agents: { create: async (input: unknown) => { calls.push(input); return child; } } };
-    } },
+      return workspace;
+    }, ref: () => ({ ...workspace, refresh: async () => workspace }) },
   } };
   let handoff!: (input: any, context: any) => Promise<string>;
   const cleanup = contribute({
@@ -1015,7 +1062,8 @@ test("Conductor handoff requires the displayed confirmed revision and creates on
     assert.equal(await handoff({ agentId: "parent", workId: item.id, revision: 3 }, context), "child");
     assert.equal(metadata[executionAgentKey], "child");
     assert.equal(await handoff({ agentId: "parent", workId: item.id, revision: 3 }, context), "child");
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 2);
+    assert.equal(sent.length, 1);
     assert.deepEqual(workspaceCalls, [{
       source: { kind: "directory", path: project },
       callerAgentId: "parent",
@@ -1025,8 +1073,9 @@ test("Conductor handoff requires the displayed confirmed revision and creates on
     assert.equal(calls[0].parent, parent);
     assert.equal(calls[0].metadata[roleKey], "orchestrator");
     assert.equal(calls[0].metadata[workKey], item.id);
-    assert.equal(calls[0].metadata[missionRunKey].status, "running");
-    assert.equal(calls[0].clientMessageId, calls[0].metadata[missionRunKey].continuationMessageId);
+    assert.equal(calls[0].prompt, undefined);
+    assert.equal(calls[1].prompt, undefined);
+    assert.equal(native.get("child").metadata[missionRunKey].status, "running");
   } finally {
     await cleanup?.();
   }
@@ -1044,6 +1093,9 @@ test("Lifecycle actions preserve blockers, verify user observations and archive 
     [roleKey]: "orchestrator", [workKey]: item.id,
     [roleConfigKey]: { role: "orchestrator", provider: "opencode", model: "vendor/model", skills: [] },
   };
+  saveProjectTeam(project, [metadata[roleConfigKey] as any]);
+  metadata[projectTeamKey] = readProjectTeam(project).id;
+  metadata[roleConfigKey] = roleNode("orchestrator", readProjectTeam(project).nodes);
   const agent = { id: "lifecycle", cwd: project, provider: "opencode", model: "vendor/model", status: "idle", pendingPermissions: [], metadata };
   const worker = { id: "worker", cwd: project, status: "idle", pendingPermissions: [], metadata: { [roleKey]: "reviewer" }, labels: { "paseo.parent-agent-id": agent.id } };
   const other = { id: "other", cwd: root, status: "running", pendingPermissions: [], metadata: { [roleKey]: "orchestrator", [workKey]: "other" } };
@@ -1121,6 +1173,20 @@ test("Lifecycle actions preserve blockers, verify user observations and archive 
 });
 
 test("Deploy creates idle native sessions once and handoff reuses the orchestrator", async () => {
+  const project = join(root, "dirty-checkout");
+  mkdirSync(project);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: project });
+  git("init", "-q");
+  writeFileSync(join(project, "tracked"), "original\n");
+  writeFileSync(join(project, "staged"), "original\n");
+  git("add", "tracked", "staged");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+  writeFileSync(join(project, "tracked"), "previous Mission\n");
+  writeFileSync(join(project, "staged"), "staged change\n");
+  git("add", "staged");
+  writeFileSync(join(project, "untracked"), "user change\n");
+  const snapshot = () => ["tracked", "staged", "untracked", ".git/index"].map(file => readFileSync(join(project, file)));
+  const dirty = snapshot();
   const nodes = [
     { role: "orchestrator", provider: "opencode", model: "vendor/model", skills: ["implementation"] },
     { role: "librarian", provider: "opencode", model: "vendor/model", modeId: "plan", permissionPolicy: "native" as const, skills: ["verification"] },
@@ -1174,10 +1240,11 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     workspaces: { create: async (input: any) => { if (!workspaceKeys.has(input.idempotencyKey)) workspaceCount++; workspaceKeys.add(input.idempotencyKey); return workspace; }, ref: () => workspace },
   } };
   const handlers = new Map<unknown, (input: any, context: any) => Promise<string>>();
-  const cleanup = contribute({
+  const execution = registerMissionExecution({
     handle(contract: unknown, handler: (input: any, context: any) => Promise<string>) { handlers.set(contract, handler); },
     addHook() {},
   } as unknown as PluginServerContext);
+  const cleanup = execution.cleanup;
   try {
     const deploy = handlers.get(deployPresetRpc)!;
     const handoff = handlers.get(missionHandoffRpc)!;
@@ -1287,16 +1354,45 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     const competing = core(["work", "create", "Competing Mission"], project) as { id: string };
     core(["mission", "propose", competing.id, '{"objective":"Compete","acceptance":[{"id":"A1","text":"Verified"}]}', "--revision", "1"], project);
     core(["mission", "confirm", competing.id, "--revision", "2"], project);
-    const starts = await Promise.allSettled([handoff(nextInput, context), handoff(nextInput, context),
-      handoff({ agentId: "child-1", workId: competing.id, revision: 3 }, context)]);
-    assert.deepEqual(starts.slice(0, 2), [{ status: "fulfilled", value: "child-5" }, { status: "fulfilled", value: "child-5" }]);
-    assert.equal(starts[2].status, "rejected");
-    assert.match(String((starts[2] as PromiseRejectedResult).reason), /Another Mission/);
+    await assert.rejects(handoff(nextInput, context), /unfinished Mission/);
+    const review = await handlers.get(missionReviewRpc)!({ agentId: "conductor", workId: next.id }, context) as any;
+    await handlers.get(missionQueueRpc)!({ agentId: "conductor", action: { kind: "add", workId: next.id, fingerprint: review.fingerprint, freshSession: true } }, context);
+    assert.equal(calls.length, 4);
+    const projectId = projectIdentity(project).id;
+    writeFileSync(join(project, ".git/index"), "invalid index");
+    await execution.reconcileQueues(context.paseo as any);
+    assert.match(readMissionQueue(projectId).paused!, /index file|index signature/);
+    assert.equal(readMissionQueue(projectId).entries[0].status, "queued");
+    assert.equal(calls.length, 4);
+    assert.equal(readFileSync(join(project, ".git/index"), "utf8"), "invalid index");
+    writeFileSync(join(project, ".git/index"), dirty[3]);
+    await handlers.get(missionQueueRpc)!({ agentId: "conductor", action: { kind: "resume" } }, context);
+    const blob = git("rev-parse", "HEAD:tracked").toString().trim();
+    execFileSync("git", ["update-index", "--index-info"], {
+      cwd: project,
+      input: `0 ${"0".repeat(blob.length)}\ttracked\n100644 ${blob} 1\ttracked\n100644 ${blob} 2\ttracked\n`,
+    });
+    const conflicted = snapshot();
+    await execution.reconcileQueues(context.paseo as any);
+    const conflictQueue = readMissionQueue(projectId);
+    assert.match(conflictQueue.paused!, /Unresolved Git conflicts/);
+    assert.equal(conflictQueue.entries[0].status, "queued");
+    assert.equal(calls.length, 4);
+    assert.deepEqual(snapshot(), conflicted);
+    // Restore only this disposable fixture's known index, preserving dirty files.
+    writeFileSync(join(project, ".git/index"), dirty[3]);
+    saveMissionQueue(projectId, { ...conflictQueue, paused: "Error: Uncommitted changes in the next Mission checkout" });
+    await handlers.get(missionQueueRpc)!({ agentId: "conductor", action: { kind: "resume" } }, context);
+    await execution.reconcileQueues(context.paseo as any);
+    assert.equal((await parent.refresh()).agent.metadata[executionAgentKey], "child-5");
+    assert.deepEqual(snapshot(), dirty);
+    assert.match(messages.at(-1)!, /Inspect and preserve existing changes/);
+    await assert.rejects(handoff({ agentId: "child-1", workId: competing.id, revision: 3 }, context), /Another Mission/);
     assert.equal(replacement.metadata[workKey], item.id);
     assert.deepEqual(replacement.metadata[missionRunKey], { ...originalRun, cleanupPending: false });
     assert.deepEqual(replacement.metadata[deployedRolesKey], originalTeam);
     assert.deepEqual(core(["work", "show", item.id], project), originalWork);
-    assert.equal(calls.length, 5);
+    assert.equal(calls.length, 6);
     const nextAgent = (await handles.get("child-5").refresh()).agent;
     const nextRun = structuredClone(nextAgent.metadata[missionRunKey]);
     await parent.setMetadata({ [workKey]: item.id });
@@ -1322,7 +1418,7 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     assert.equal(await handoff({ agentId: "child-1", workId: item.id, revision: 7 }, context), "child-1");
     assert.equal(replacement.status, "idle");
     assert.equal(workspaceCount, 3);
-    assert.equal(messages.length, 5);
+    assert.equal(messages.length, 6);
     replacement.metadata[missionRunKey].status = "paused";
     const stagedHealth = await health({ agentId: "child-3" }, context) as any;
     assert.equal(stagedHealth.partial, false);
@@ -1330,18 +1426,18 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     assert.equal((await health({ agentId: "child-3" }, context) as any).roles.find((r: any) => r.role === "librarian").status, "Closed");
     assert.equal((await recover({ agentId: "child-3", rootId: "child-3", role: "librarian" }, context) as any).partial, false);
     assert.equal(stagedWorker.status, "idle");
-    assert.equal(calls.length, 5);
+    assert.equal(calls.length, 6);
     stagedWorker.model = "vendor/wrong";
     assert.equal((await health({ agentId: "child-3" }, context) as any).roles.find((r: any) => r.role === "librarian").status, "Mismatch");
     stagedWorker.model = nodes[1].model;
     stagedWorker.archivedAt = "archived";
     assert.equal((await health({ agentId: "child-3" }, context) as any).roles.find((r: any) => r.role === "librarian").status, "Archived");
     assert.equal((await recover({ agentId: "child-3", rootId: "child-3", role: "librarian" }, context) as any).partial, false);
-    assert.equal(calls.length, 6);
+    assert.equal(calls.length, 7);
     await recover({ agentId: "child-3", rootId: "child-3", role: "librarian" }, context);
-    assert.equal(calls.length, 6);
+    assert.equal(calls.length, 7);
     assert.equal(stagedWorker.archivedAt, "archived");
-    const recoveredWorker = (await handles.get("child-6").refresh()).agent;
+    const recoveredWorker = (await handles.get("child-7").refresh()).agent;
     recoveredWorker.labels["paseo.parent-agent-id"] = "foreign-parent";
     const wrongParent = (await health({ agentId: "child-3" }, context) as any).roles.find((r: any) => r.role === "librarian");
     assert.equal(wrongParent.status, "Mismatch");
@@ -1351,6 +1447,64 @@ test("Deploy creates idle native sessions once and handoff reuses the orchestrat
     await assert.rejects(health({ agentId: "conductor" }, context));
     assert.equal(await abandon({ agentId: "conductor", rootId: "unavailable-root" }, context) as any, true);
     assert.equal((await parent.refresh()).agent.metadata[pendingDeploymentKey], null);
+    const discovered = await workspace.agents.create({
+      parent, idempotencyKey: "discovered-partial", metadata: {
+        [roleKey]: "orchestrator", [roleConfigKey]: roleNode("orchestrator", nodes),
+        [projectTeamKey]: team.id, [deploymentNodesKey]: nodes.map(node => roleNode(node.role, nodes)),
+        [deploymentAttemptKey]: "discovered-partial",
+      },
+    });
+    assert.equal((await health({ agentId: "conductor" }, context) as any).rootId, discovered.id);
+    const originalSetMetadata = parent.setMetadata;
+    const beforeAttempt = (await parent.refresh()).agent.metadata[deploymentAttemptKey];
+    parent.setMetadata = async patch => {
+      if (patch[pendingDeploymentKey] === null) throw new Error("Simulated final metadata failure");
+      return originalSetMetadata(patch);
+    };
+    await assert.rejects(abandon({ agentId: "conductor", rootId: discovered.id }, context), /Simulated final metadata failure/);
+    assert.equal((await discovered.refresh()).agent.metadata[retiredExecutionKey], true);
+    assert.equal((await health({ agentId: "conductor" }, context) as any).rootId, discovered.id);
+    parent.setMetadata = originalSetMetadata;
+    assert.equal(await abandon({ agentId: "conductor", rootId: discovered.id }, context) as any, true);
+    assert.equal((await discovered.refresh()).agent.metadata[retiredExecutionKey], true);
+    assert.notEqual((await parent.refresh()).agent.metadata[deploymentAttemptKey], beforeAttempt);
+    const interrupted = await workspace.agents.create({
+      parent, idempotencyKey: "interrupted-abandonment", metadata: {
+        [roleKey]: "orchestrator", [roleConfigKey]: roleNode("orchestrator", nodes),
+        [projectTeamKey]: team.id, [deploymentNodesKey]: nodes.map(node => roleNode(node.role, nodes)),
+        [deploymentAttemptKey]: "interrupted-abandonment", [retiredExecutionKey]: true,
+      },
+    });
+    await parent.setMetadata({ [pendingDeploymentKey]: interrupted.id });
+    assert.equal((await health({ agentId: "conductor" }, context) as any).rootId, interrupted.id);
+    assert.equal(await abandon({ agentId: "conductor", rootId: interrupted.id }, context) as any, true);
+    assert.equal((await parent.refresh()).agent.metadata[pendingDeploymentKey], null);
+
+    // Queue while A is running; ordinary dirty changes must survive automatic
+    // dispatch once A completes and all native workers stop.
+    saveMissionQueue(projectId, { entries: [] });
+    replacement.metadata[missionRunKey].status = "running";
+    const competingReview = await handlers.get(missionReviewRpc)!({ agentId: "conductor", workId: competing.id }, context) as any;
+    const queueRpc = handlers.get(missionQueueRpc)!;
+    await queueRpc({ agentId: "conductor", action: { kind: "add", workId: competing.id, fingerprint: competingReview.fingerprint } }, context);
+    await execution.reconcileQueues(context.paseo as any);
+    assert.match(readMissionQueue(projectId).waiting!, /running Mission/);
+    core(["acceptance", "record", item.id, "A1", "Fixture passed", "--revision", "7"], project);
+    core(["work", "complete", item.id, "--revision", "8"], project);
+    replacement.metadata[missionRunKey].status = "completed";
+    replacementWorker.backgroundWork = { count: 1 };
+    await execution.reconcileQueues(context.paseo as any);
+    assert.match(readMissionQueue(projectId).waiting!, /background work/);
+    replacementWorker.backgroundWork = { count: 0 };
+    const completedWork = core(["work", "show", item.id], project);
+    const countBefore = messages.length;
+    await execution.reconcileQueues(context.paseo as any);
+    assert.equal(readMissionQueue(projectId).paused, undefined);
+    assert.equal(readMissionQueue(projectId).entries.length, 0);
+    assert.equal(replacement.metadata[missionRunKey].workId, competing.id);
+    assert.equal(messages.length, countBefore + 1);
+    assert.deepEqual(snapshot(), dirty);
+    assert.deepEqual(core(["work", "show", item.id], project), completedWork);
   } finally {
     await cleanup?.();
   }

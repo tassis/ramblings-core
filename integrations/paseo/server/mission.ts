@@ -10,12 +10,12 @@ import { draftWork } from "./drafting";
 import { checkPrimaryPolicy, checkWorkerPolicy } from "./permissions";
 import { hasBlockedRemainingTasks, missionStartBlocker, waitingForManualChecks } from "../shared/mission-state";
 import { assertStoppedTeam, beginTeamStop, endTeamStop, projectExecutions, projectExecutionSerial, stopNativeTeam, teamKey, teamSerial, teamStopping } from "./team-stop";
-import { deploymentNodes, inspectTeam, recoverRole, resolveHealthRoot, roleHealth } from "./team-health";
+import { deploymentNodes, ensureTeamReady, inspectTeam, recoverRole, resolveHealthRoot, reviewedDeploymentNodes, verifyReviewedTeamReady } from "./team-health";
 import { missionQueueRpc, missionReviewRpc } from "../shared/contract";
 import { authorizeEntry, queuedProjects, readMissionQueue, reviewMission, saveMissionQueue } from "./mission-queue";
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-const executionTeamKey = "ramblings-paseo.execution-team";
+import { executionTeamKey, stagedMissionKey } from "../shared/contract";
 const executionHistoryKey = "ramblings-paseo.execution-history";
 
 function validateModel(agent: PaseoAgent) {
@@ -36,7 +36,7 @@ const continuation = (id: string) =>
   `Continue the explicitly started Ramblings Mission ${id} as Orchestrator. First call ramblings_current_context to recover the current persisted role, run, Work Item and progress; do not rely on a previous summary or binding. Read the current Work Item and confirmed objective, constraints, decisions, and relevant documents. Reconcile changes before acting. A material change requires a proposal and explicit user confirmation; do not confirm it yourself. If a proposal is pending, pause and let the user review it. Choose the next useful task, implement or coordinate using native collaboration, and independently verify results. Update the checklist and acceptance evidence. Progress reports do not end the Mission. Complete through the Core CLI only when all acceptance criteria are verified. If user input or a concrete blocker is necessary, record it and use ramblings_pause_mission. Do not wait for routine approval.`;
 
 function executionPrompt(id: string, reassessment?: string, compacted = false) {
-  return continuation(id) + (compacted ? "\nThe previous native turn reported compaction. Recover from persisted Core context before proceeding." : "") + (reassessment ? `\nThe user requested reassessment of blocked work and reported: ${reassessment}\nIndependently check the relevant prerequisites before changing any blocked task. Keep unresolved blockers; do not infer permission approval or proposal confirmation.` : "");
+  return continuation(id) + "\nThe checkout may contain changes from the user or previous Missions. Inspect and preserve existing changes; do not arbitrarily overwrite, discard, stash or commit them." + (compacted ? "\nThe previous native turn reported compaction. Recover from persisted Core context before proceeding." : "") + (reassessment ? `\nThe user requested reassessment of blocked work and reported: ${reassessment}\nIndependently check the relevant prerequisites before changing any blocked task. Keep unresolved blockers; do not infer permission approval or proposal confirmation.` : "");
 }
 
 function runOf(agent: Pick<PaseoAgent, "metadata">) {
@@ -135,6 +135,18 @@ export function registerMissionExecution(server: PluginServerContext) {
         queue.observedRunIds = executions.map(candidate => runOf(candidate)!.id);
         queue.watchedRunIds = executions.filter(candidate => runOf(candidate)?.status === "running").map(candidate => runOf(candidate)!.id);
         delete queue.paused;
+      } else if (action.kind === "reorder") {
+        const ids = queue.entries.map(entry => entry.id);
+        if (JSON.stringify(ids) !== JSON.stringify(action.expectedEntryIds))
+          throw new Error("Queue changed; refresh before reordering");
+        if (queue.entries.some(entry => entry.status === "dispatching"))
+          throw new Error("Resolve the pending dispatch first");
+        if (action.entryIds.length !== ids.length ||
+            new Set(action.entryIds).size !== ids.length ||
+            action.entryIds.some(id => !ids.includes(id)))
+          throw new Error("Invalid Queue order; refresh before reordering");
+        const byId = new Map(queue.entries.map(entry => [entry.id, entry]));
+        queue.entries = action.entryIds.map(id => byId.get(id)!);
       } else if ("entryId" in action) {
         const index = queue.entries.findIndex(entry => entry.id === action.entryId);
         if (index < 0) throw new Error("Queue changed; refresh and review");
@@ -173,7 +185,13 @@ export function registerMissionExecution(server: PluginServerContext) {
           if (queue.paused || !queue.entries.length) return;
           if (permissionDenials.has(projectId)) return;
           delete queue.waiting;
-          const entry = queue.entries.find(candidate => existsSync(candidate.cwd) && projectIdentity(candidate.cwd).id === projectId);
+          const entry = queue.entries.find(candidate => {
+            try {
+              return existsSync(candidate.cwd) && projectIdentity(candidate.cwd).id === projectId;
+            } catch {
+              return false;
+            }
+          });
           if (!entry) {
             for (const candidate of queue.entries) {
               if (candidate.status === "dispatching") {
@@ -271,8 +289,8 @@ export function registerMissionExecution(server: PluginServerContext) {
               continue;
             }
             try {
-              const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: review.work.worktree ?? candidate.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-              if (dirty.trim()) throw new Error("Uncommitted changes in the next Mission checkout");
+              const conflicts = execFileSync("git", ["--no-optional-locks", "ls-files", "--unmerged"], { cwd: review.work.worktree ?? candidate.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+              if (conflicts.trim()) throw new Error("Unresolved Git conflicts in the next Mission checkout");
             } catch (error) {
               if (!String(error).includes("not a git repository")) {
                 queue.paused = String(error);
@@ -323,9 +341,20 @@ export function registerMissionExecution(server: PluginServerContext) {
     projectStart(agentId, paseo, () => serial(agentId, async () => {
       const handle = paseo.agents.ref(agentId);
       const agent = (await handle.refresh())?.agent;
-      if (!agent || agent.archivedAt || agent.metadata?.[roleKey] !== "conductor" || agent.metadata?.[pendingDeploymentKey] !== rootId)
+      if (!agent || agent.archivedAt || agent.metadata?.[roleKey] !== "conductor")
+        throw new Error("Partial deployment changed; refresh and review");
+      const pending = agent.metadata?.[pendingDeploymentKey];
+      const root = pending === rootId ? (await paseo.agents.ref(rootId)?.refresh())?.agent : await resolveHealthRoot(agent, paseo);
+      if (pending !== rootId && (!root || root.id !== rootId || root.id === agent.metadata?.[executionAgentKey] ||
+          !(root.metadata?.[stagedMissionKey] || root.metadata?.[deploymentAttemptKey])))
         throw new Error("Partial deployment changed; refresh and review");
       await assertProjectAvailable(agent, undefined, paseo);
+      if (root && root.metadata?.[roleKey] === "orchestrator" && root.labels?.["paseo.parent-agent-id"] === agent.id &&
+          projectIdentity(root.cwd).id === projectIdentity(agent.cwd).id) {
+        await assertStoppedTeam(root, paseo);
+        if (pending !== rootId) await handle.setMetadata({ [pendingDeploymentKey]: rootId });
+        await paseo.agents.ref(rootId).setMetadata({ [retiredExecutionKey]: true, [stagedMissionKey]: null });
+      }
       await handle.setMetadata({ [pendingDeploymentKey]: null, [deploymentAttemptKey]: randomUUID() });
       return true;
     })),
@@ -355,9 +384,12 @@ export function registerMissionExecution(server: PluginServerContext) {
         const refreshed = (await paseo.agents.ref(root.id).refresh())?.agent;
         if (!refreshed) throw new Error("Implementation team unavailable");
         const health = await inspectTeam(refreshed, paseo, agent.metadata?.[roleKey] === "conductor" ? agent.id : undefined);
-        if (!health.partial && agent.metadata?.[pendingDeploymentKey] === root.id) {
+        const pending = agent.metadata?.[roleKey] === "conductor" &&
+          (agent.metadata?.[pendingDeploymentKey] === root.id ||
+            root.id !== agent.metadata?.[executionAgentKey] && !!(refreshed.metadata?.[stagedMissionKey] || refreshed.metadata?.[deploymentAttemptKey]));
+        if (!health.partial && pending) {
           const previousId = agent.metadata?.[executionAgentKey];
-          if (typeof previousId === "string" && previousId !== root.id) {
+          if (!refreshed.metadata?.[stagedMissionKey] && typeof previousId === "string" && previousId !== root.id) {
             const previousHandle = paseo.agents.ref(previousId);
             const previous = (await previousHandle.refresh())?.agent;
             if (previous && !previous.archivedAt && previous.cwd === agent.cwd &&
@@ -369,6 +401,7 @@ export function registerMissionExecution(server: PluginServerContext) {
             }
           }
           await paseo.agents.ref(agent.id).setMetadata({ [executionAgentKey]: root.id, [pendingDeploymentKey]: null });
+          await paseo.agents.ref(root.id).setMetadata({ [deploymentAttemptKey]: null });
         }
         return health;
       });
@@ -572,14 +605,23 @@ export function registerMissionExecution(server: PluginServerContext) {
           throw new Error("Resume the original Mission execution instead of creating another run");
       }
       await assertStoppedTeam(agent, paseo);
+      const selectedTeam = queueTeam(agent);
+      await ensureTeamReady(agent, selectedTeam, paseo, agent.labels?.["paseo.parent-agent-id"]);
       assertReviewed(agent, workId, fingerprint, work.revision, action === "reassess");
-      return dispatch(handle, { id: randomUUID(), runtimeId, workId, status: "running", revision: work.revision, confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0 }, action === "reassess" ? reassessment : undefined);
+      return dispatch(handle, { id: randomUUID(), runtimeId, workId, status: "running", revision: work.revision, confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0 }, action === "reassess" ? reassessment : undefined, { [executionTeamKey]: selectedTeam }, async () => {
+        await verifyReviewedTeamReady(agent.id, selectedTeam, paseo, agent.labels?.["paseo.parent-agent-id"]);
+        const latest = (await handle.refresh())?.agent;
+        if (!latest || latest.metadata?.[workKey] !== workId ||
+            (latest.metadata?.[projectTeamKey] ?? null) !== (agent.metadata?.[projectTeamKey] ?? null))
+          throw new Error("Mission binding or reviewed Team changed");
+        assertReviewed(latest, workId, fingerprint, work.revision, action === "reassess");
+      });
     });
     return projectStart(agentId, paseo, control);
   });
 
   server.handle(activatePresetRpc, async ({ agentId, project }, { paseo }) =>
-    serial(agentId, async () => {
+    projectStart(agentId, paseo, () => serial(agentId, async () => {
       const parent = paseo.agents.ref(agentId);
       const agent = (await parent.refresh())?.agent;
       if (!agent || agent.archivedAt || agent.metadata?.[roleKey] !== "conductor" || agent.status !== "idle" || agent.pendingPermissions.length)
@@ -592,7 +634,7 @@ export function registerMissionExecution(server: PluginServerContext) {
         await parent.setMetadata({ [projectTeamKey]: scope });
       await parent.reload();
       return true;
-    }),
+    })),
   );
   server.handle(deployPresetRpc, async ({ agentId, nodes, project, replace, expectedAgentId }, { paseo }) =>
     projectStart(agentId, paseo, () => serial(agentId, async () => {
@@ -608,7 +650,7 @@ export function registerMissionExecution(server: PluginServerContext) {
       const configured = team?.nodes ?? readTeam();
       if (JSON.stringify(configured) !== JSON.stringify(nodes)) throw new Error("Preset changed; refresh and save first");
       const lead = roleNode("orchestrator", configured);
-      const collaborators = configured.filter(node => node.role !== "conductor" && node.role !== "orchestrator").map(node => roleNode(node.role, configured));
+      const collaborators = configured.filter(node => node.role !== "conductor" && node.role !== "orchestrator" && node.provider && node.model).map(node => roleNode(node.role, configured));
       for (const node of [lead, ...collaborators]) {
         await checkWorkerPolicy(node, agent.cwd, paseo);
       }
@@ -621,6 +663,10 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (replace && (typeof linked !== "string" || linked !== expectedAgentId))
         throw new Error("Linked execution changed; refresh the panel");
       let existing = typeof linked === "string" ? (await paseo.agents.ref(linked).refresh())?.agent : undefined;
+      if (existing && (existing.metadata?.[roleKey] !== "orchestrator" ||
+          existing.labels?.["paseo.parent-agent-id"] !== agent.id ||
+          projectIdentity(existing.cwd).id !== projectIdentity(agent.cwd).id))
+        throw new Error("Linked implementation identity differs; no unrelated session was changed");
       if (existing?.archivedAt) existing = undefined;
       if (existing?.workspaceId) {
         const currentWorkspace = await paseo.workspaces.ref(existing.workspaceId).refresh();
@@ -686,44 +732,21 @@ export function registerMissionExecution(server: PluginServerContext) {
           parent, title: "Orchestrator — Team",
           idempotencyKey: `ramblings-deploy:${agentId}:${typeof linked === "string" ? linked : "initial"}${attemptSuffix}:orchestrator`,
           config: { provider: `${lead.provider}/${lead.model}`, ...(lead.modeId ? { modeId: lead.modeId } : {}) },
-          metadata: { [roleKey]: lead.role, [roleConfigKey]: lead, [deploymentNodesKey]: [lead, ...collaborators], ...(team ? { [projectTeamKey]: team.id } : {}) },
+           metadata: { [roleKey]: lead.role, [roleConfigKey]: lead, [deploymentNodesKey]: [lead, ...collaborators],
+             [deploymentAttemptKey]: `ramblings-deploy:${agentId}:${typeof linked === "string" ? linked : "initial"}${attemptSuffix}`, ...(team ? { [projectTeamKey]: team.id } : {}) },
         });
       } catch (error) {
         throw new Error(`Orchestrator: ${String(error)}`);
       }
       const staged = (await orchestrator.refresh())?.agent;
-      await orchestrator.setMetadata({ [deploymentNodesKey]: [lead, ...collaborators] });
       await parent.setMetadata({ [pendingDeploymentKey]: orchestrator.id });
       if (!staged) throw new Error("Orchestrator: staged native session is unavailable");
       if (staged.cwd !== agent.cwd || (workspace.id && staged.workspaceId !== workspace.id) || (staged.metadata?.[projectTeamKey] ?? null) !== scope)
         throw new Error("Orchestrator: staged project or role scope differs from deployment");
-      const leadHealth = await roleHealth(staged, lead, orchestrator.id, true, paseo, agentId);
-      if (leadHealth.status !== "Ready") throw new Error(`Orchestrator: ${leadHealth.detail}`);
-      const saved = z.record(z.string(), z.string()).safeParse(staged.metadata?.[deployedRolesKey]).data ?? {};
-      const errors: Record<string, string> = {};
-      for (const node of collaborators) {
-        try {
-          if (!saved[node.role]) {
-            const child = await workspace.agents.create({
-              parent: orchestrator, title: node.role,
-              idempotencyKey: `ramblings-deploy:${orchestrator.id}:${node.role}:initial`,
-              config: { provider: `${node.provider}/${node.model}`, ...(node.modeId ? { modeId: node.modeId } : {}) },
-              metadata: { [roleKey]: node.role, [roleConfigKey]: node, ...(team ? { [projectTeamKey]: team.id } : {}) },
-            });
-            saved[node.role] = child.id;
-            await orchestrator.setMetadata({ [deployedRolesKey]: saved });
-          }
-        } catch (error) {
-          errors[node.role] = String(error);
-        }
-      }
-      await orchestrator.setMetadata({ [deploymentErrorsKey]: errors });
-      const verified = (await orchestrator.refresh())?.agent;
-      if (!verified) throw new Error("Orchestrator: native session unavailable after deployment");
-      const health = await inspectTeam(verified, paseo, agentId);
-      if (health.partial) throw new Error(`Partial deployment: ${health.roles.filter(role => role.status !== "Ready").map(role => `${role.role}: ${role.detail}`).join("; ")}`);
+      await ensureTeamReady(staged, configured, paseo, agentId);
       if (replaced) await checkReplacement(replaced, true);
       await parent.setMetadata({ [executionAgentKey]: orchestrator.id, [pendingDeploymentKey]: null });
+      await orchestrator.setMetadata({ [deploymentAttemptKey]: null });
       return orchestrator.id;
     })),
   );
@@ -758,23 +781,35 @@ export function registerMissionExecution(server: PluginServerContext) {
         projectIdentity(owner.cwd).id === projectIdentity(agent.cwd).id ? paseo.agents.ref(owner.id) : undefined;
       const linked = (role === "conductor" ? agent : owner)?.metadata?.[executionAgentKey];
       const linkedAgent = typeof linked === "string" ? (await paseo.agents.ref(linked).refresh())?.agent : undefined;
-      const executions = await projectExecutions(agent.cwd, paseo);
+      const executions = await projectExecutions(agent.cwd, paseo, true);
       // Native execution metadata is authoritative, including sessions created before switching existed.
       const safeLinked = linkedAgent && linkedAgent.metadata?.[roleKey] === "orchestrator" &&
+        linkedAgent.labels?.["paseo.parent-agent-id"] === owner?.id &&
         projectIdentity(linkedAgent.cwd).id === projectIdentity(agent.cwd).id ? linkedAgent : undefined;
+      if (linkedAgent && !safeLinked) throw new Error("Linked implementation identity differs; refresh Team Health");
       const candidates = [...executions, ...(safeLinked ? [safeLinked] : []), ...(role === "orchestrator" ? [agent] : [])];
+      const staged = [...new Map(candidates.filter(candidate => {
+        const stage = z.object({ workId: z.string(), sourceId: z.string(), fresh: z.boolean() }).safeParse(candidate.metadata?.[stagedMissionKey]).data;
+        return !candidate.archivedAt && !candidate.metadata?.[retiredExecutionKey] && !runOf(candidate) &&
+          stage?.workId === workId && stage.sourceId === agentId && stage.fresh === !!freshSession;
+      }).map(candidate => [candidate.id, candidate])).values()];
+      if (staged.length > 1) throw new Error("Multiple partial deployments match this Mission; resolve Team Health first");
       const matching = [...new Map(candidates.filter(candidate => !candidate.archivedAt &&
         !candidate.metadata?.[retiredExecutionKey] && runOf(candidate)?.workId === workId)
         .map(candidate => [candidate.id, candidate])).values()];
       if (matching.length > 1) throw new Error("Multiple execution sessions match this Mission; review the original session before resuming");
-      let existing: PaseoAgent | undefined = matching[0] ?? (!freshSession && safeLinked && !safeLinked.archivedAt &&
+      if (freshSession && matching.some(candidate => runOf(candidate)?.dispatchAccepted !== false))
+        throw new Error("This Mission already has an execution session; resume the original Mission instead");
+      let existing: PaseoAgent | undefined = matching[0] ?? staged[0] ?? (!freshSession && safeLinked && !safeLinked.archivedAt &&
         !safeLinked.metadata?.[retiredExecutionKey] && !runOf(safeLinked) ? safeLinked : undefined);
+      if (!existing && !freshSession && typeof linked === "string" && !linkedAgent)
+        throw new Error("Linked Team is unavailable; recover it or explicitly choose Queue with New Team");
       const selectedTeam = queueTeam(agent);
       if (existing && realpathSync(existing.cwd) !== realpathSync(targetCwd)) {
         if (runOf(existing)) throw new Error("Original execution uses a different checkout; review from that checkout");
         existing = undefined;
       }
-      if (dispatchId && !existing && !freshSession) {
+      if (!existing && !freshSession) {
         const completed = safeLinked ?? (role === "orchestrator" ? agent : undefined);
         const previous = completed && runOf(completed);
         const usage = completed?.lastUsage;
@@ -782,14 +817,20 @@ export function registerMissionExecution(server: PluginServerContext) {
           usage.contextWindowUsedTokens >= usage.contextWindowMaxTokens;
         const contextWarning = completed?.sessionMetrics?.some(metric =>
           /context/i.test(metric.label) && ["warning", "danger"].includes(metric.tone ?? ""));
-        if (completed && previous?.status === "completed" && !completed.archivedAt && !contextFull && !contextWarning &&
-            !completed.metadata?.[retiredExecutionKey] && completed.status === "idle" &&
-            completed.cwd === targetCwd &&
-            (completed.metadata?.[projectTeamKey] ?? null) === (agent.metadata?.[projectTeamKey] ?? null) &&
-            JSON.stringify(completed.metadata?.[executionTeamKey]) === JSON.stringify(selectedTeam) &&
-            showWork(completed.cwd, previous.workId).status === "completed") {
-          const health = await inspectTeam(completed, paseo);
-          if (!health.partial) existing = completed;
+        if (completed?.archivedAt)
+          throw new Error("Linked Team was archived; explicitly choose Queue with New Team");
+        if (completed) {
+          await assertProjectAvailable(agent, undefined, paseo);
+          const reason = completed.metadata?.[retiredExecutionKey] ? "Existing Team was replaced" :
+            previous?.status !== "completed" ? "Existing Team has an unfinished Mission" :
+            contextFull || contextWarning ? "Existing Orchestrator context is exhausted" :
+            completed.status !== "idle" ? `Existing Orchestrator is ${completed.status}` :
+            completed.cwd !== targetCwd ? "Existing Team uses another checkout" :
+            (completed.metadata?.[projectTeamKey] ?? null) !== (agent.metadata?.[projectTeamKey] ?? null) ? "Existing Team uses another preset scope" :
+            completed.metadata?.[executionTeamKey] && JSON.stringify(completed.metadata[executionTeamKey]) !== JSON.stringify(selectedTeam) ? "Existing Team differs from the reviewed specification" :
+            showWork(completed.cwd, previous.workId).status !== "completed" ? "Existing Mission is not completed in Core" : undefined;
+          if (reason) throw new Error(`${reason}; recover it or explicitly choose Queue with New Team`);
+          existing = completed;
         }
       }
       if (existing?.workspaceId) {
@@ -816,8 +857,7 @@ export function registerMissionExecution(server: PluginServerContext) {
         if (JSON.stringify(node) !== JSON.stringify(roleNode("orchestrator", selectedTeam)))
           throw new Error("Original execution uses a different role configuration; review before resuming");
         if (existing && ((existing.metadata?.[projectTeamKey] ?? null) !== (team?.id ?? null) ||
-            (existing.metadata?.[executionTeamKey] && JSON.stringify(existing.metadata[executionTeamKey]) !== JSON.stringify(selectedTeam)) ||
-            (await inspectTeam(existing, paseo)).partial))
+            (existing.metadata?.[executionTeamKey] && JSON.stringify(existing.metadata[executionTeamKey]) !== JSON.stringify(selectedTeam))))
           throw new Error("Original execution team differs from the reviewed team; resolve team health first");
       }
       await assertProjectAvailable(agent, existing?.id, paseo);
@@ -826,6 +866,16 @@ export function registerMissionExecution(server: PluginServerContext) {
         ...(dispatchId ? { dispatchAccepted: false } : {}),
         confirmedRevisions: work.mission!.confirmed!.length, unchangedTurns: 0,
         continuationMessageId: randomUUID(),
+      };
+      const verifyStart = async (rootId: string) => {
+        await verifyReviewedTeamReady(rootId, selectedTeam, paseo, conductor?.id);
+        const source = (await parent.refresh())?.agent;
+        if (!source || source.archivedAt ||
+            (source.metadata?.[projectTeamKey] ?? null) !== (agent.metadata?.[projectTeamKey] ?? null) ||
+            (!dispatchId && role === "conductor" && source.metadata?.[workKey] !== workId))
+          throw new Error("Mission binding or reviewed Team scope changed");
+        assertReviewed(source, workId, fingerprint, revision, !!reassessment);
+        checkDenials();
       };
       if (existing && !existing.archivedAt) {
         const handle = paseo.agents.ref(existing.id);
@@ -842,47 +892,49 @@ export function registerMissionExecution(server: PluginServerContext) {
               (!previous && (current.metadata?.[projectTeamKey] ?? null) !== (team?.id ?? null)))
             throw new Error("The deployed Orchestrator is busy or uses a different preset");
           if (previous && previous.workId !== workId &&
-              (!dispatchId || previous.status !== "completed" || showWork(current.cwd, previous.workId).status !== "completed"))
+              (previous.status !== "completed" || showWork(current.cwd, previous.workId).status !== "completed"))
             throw new Error("The associated execution belongs to another Mission");
           const queue = await handle.queue.list();
           if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
+          current = await ensureTeamReady(current, selectedTeam, paseo, conductor?.id);
           assertReviewed(agent, workId, fingerprint, revision, !!reassessment);
           checkDenials();
           const history = z.array(missionRunSchema).safeParse(current.metadata?.[executionHistoryKey]).data ?? [];
-          await dispatch(handle, run, reassessment, { [workKey]: workId, [executionTeamKey]: selectedTeam,
+          await dispatch(handle, run, reassessment, { [workKey]: workId, [executionTeamKey]: selectedTeam, [stagedMissionKey]: null,
             ...(previous && previous.workId !== workId ? { [executionHistoryKey]: [...history, previous] } : {}) },
-            () => { assertReviewed(agent, workId, fingerprint, revision, !!reassessment); checkDenials(); });
-          await conductor?.setMetadata({ [executionAgentKey]: handle.id });
+            () => verifyStart(handle.id));
+          await conductor?.setMetadata({ [executionAgentKey]: handle.id, [pendingDeploymentKey]: null });
           return handle.id;
         };
         return existing.id === agentId ? resume() : serial(existing.id, resume);
       }
+      const attemptSuffix = owner?.metadata?.[deploymentAttemptKey] ? `:${owner.metadata[deploymentAttemptKey]}` : "";
       const executionWorkspace = await paseo.workspaces.create({
         source: { kind: "directory", path: targetCwd },
         callerAgentId: agentId,
         title: `Implementation — ${work.title}`,
-        idempotencyKey: `ramblings-implementation:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}${dispatchId ? `:${dispatchId}` : ""}`,
+        idempotencyKey: `ramblings-implementation:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}${dispatchId ? `:${dispatchId}` : ""}${attemptSuffix}`,
       });
       assertReviewed(agent, workId, fingerprint, revision, !!reassessment);
       checkDenials();
       const child = await executionWorkspace.agents.create({
         ...(conductor ? { parent: conductor } : {}), title: `Orchestrator — ${work.title}`,
-        idempotencyKey: `ramblings-mission:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}${dispatchId ? `:${dispatchId}` : ""}`,
+        idempotencyKey: `ramblings-mission:${agentId}:${workId}${typeof linked === "string" ? `:${linked}` : ""}${dispatchId ? `:${dispatchId}` : ""}${attemptSuffix}`,
         config: { provider: `${node.provider}/${node.model}`, ...(node.modeId ? { modeId: node.modeId } : {}) },
         metadata: {
           [roleKey]: node.role, [roleConfigKey]: node, [workKey]: workId,
-          [missionRunKey]: run, [executionTeamKey]: selectedTeam, ...(team ? { [projectTeamKey]: team.id } : {}),
+          [stagedMissionKey]: { workId, sourceId: agentId, fresh: !!freshSession }, [executionTeamKey]: selectedTeam, [deploymentNodesKey]: reviewedDeploymentNodes(selectedTeam), ...(team ? { [projectTeamKey]: team.id } : {}),
         },
-        clientMessageId: run.continuationMessageId,
-        prompt: executionPrompt(workId, reassessment),
       });
-      if (dispatchId) await serial(child.id, async () => {
-        const current = (await child.refresh())?.agent;
-        const nativeRun = current && runOf(current);
-        if (!nativeRun || nativeRun.id !== dispatchId) throw new Error("Native dispatch identity changed");
-        await save(child, { ...nativeRun, dispatchAccepted: true });
-      });
-      await conductor?.setMetadata({ [executionAgentKey]: child.id });
+      await conductor?.setMetadata({ [pendingDeploymentKey]: child.id });
+      const current = (await child.refresh())?.agent;
+      if (!current || runOf(current)) throw new Error("Staged Orchestrator unavailable or already started");
+      await ensureTeamReady(current, selectedTeam, paseo, conductor?.id);
+      assertReviewed(agent, workId, fingerprint, revision, !!reassessment);
+      checkDenials();
+      await dispatch(child, run, reassessment, { [stagedMissionKey]: null },
+        () => verifyStart(child.id));
+      await conductor?.setMetadata({ [executionAgentKey]: child.id, [pendingDeploymentKey]: null });
       return child.id;
     });
   }

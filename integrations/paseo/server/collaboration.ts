@@ -6,6 +6,7 @@ import { workKey } from "../shared/contract";
 import { checkPrimaryPolicy, checkWorkerPolicy, matchesNativeWorkerOptions } from "./permissions";
 import { assertStoppedTeam, projectExecutions, projectExecutionSerial, teamKey, teamSerial, teamStopping } from "./team-stop";
 import type { PaseoAgent, PaseoApi } from "./paseo-types";
+import { deploymentNodes, recoverRole, roleHealth } from "./team-health";
 
 async function collaborationSerial<T>(agentId: string, paseo: PaseoApi, operation: () => Promise<T>): Promise<T> {
   const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
@@ -56,12 +57,13 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
         if (parentRole === "conductor" && !["explorer", "librarian", "oracle"].includes(role))
           throw new Error("Conductor may only consult Explorer, Librarian or Oracle");
         const projectTeam = current.metadata?.[projectTeamKey];
-        const selected = projectTeam ? readProjectTeam(current.cwd) : undefined;
+        const manifest = parentRole === "orchestrator" ? deploymentNodes(current) : undefined;
+        const selected = !manifest && projectTeam ? readProjectTeam(current.cwd) : undefined;
         if (selected && (selected.id !== projectTeam || !selected.overridden))
           throw new Error("The selected project team is unavailable");
-        const node = roleNode(role, selected?.nodes ?? readTeam());
+        const node = roleNode(role, manifest ?? selected?.nodes ?? readTeam());
         const expectedOptions = await checkWorkerPolicy(node, current.cwd, paseo);
-        if (JSON.stringify(node) !== JSON.stringify(advertisedTeam.find(member => member.role === role)))
+        if (!manifest && JSON.stringify(node) !== JSON.stringify(advertisedTeam.find(member => member.role === role)))
           throw new Error("Collaborator configuration changed; reopen the parent session to refresh its team");
         const deployed = z.record(z.string(), z.string()).safeParse(current.metadata?.[deployedRolesKey]).data;
         let collaboratorId = deployed?.[role];
@@ -77,6 +79,20 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
             collaboratorId = candidate?.agent.id;
             cursor = page.pageInfo.nextCursor ?? undefined;
           } while (!collaboratorId && cursor);
+        }
+        if (manifest) {
+          const health = await roleHealth(current, node, collaboratorId, true, paseo);
+          if (health.status === "Mismatch") throw new Error(`${role}: ${health.detail}; resolve Team Health`);
+          if (collaboratorId && !deployed?.[role] && ["Ready", "Closed"].includes(health.status))
+            await parent.setMetadata({ [deployedRolesKey]: { ...deployed, [role]: collaboratorId } });
+          if (["Missing", "Archived", "Closed", "Failed"].includes(health.status)) {
+            const latest = (await parent.refresh())?.agent;
+            if (!latest) throw new Error("Implementation session unavailable");
+            await recoverRole(latest, node, paseo);
+            const recovered = (await parent.refresh())?.agent;
+            collaboratorId = z.record(z.string(), z.string()).safeParse(recovered?.metadata?.[deployedRolesKey]).data?.[role];
+          }
+          if (!collaboratorId) throw new Error(`${role}: reviewed Team session unavailable`);
         }
         if (parentRole === "orchestrator" && collaboratorId) {
           const handle = paseo.agents.ref(collaboratorId);
@@ -99,12 +115,13 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
               throw new Error("Wait for the deployed collaborator to become idle");
             const queue = await handle.queue.list();
             if (queue.held || queue.items.length) throw new Error("Resolve the deployed collaborator queue first");
-            if (deployed?.[role] !== handle.id)
+            if (!manifest && deployed?.[role] !== handle.id)
               await parent.setMetadata({ [deployedRolesKey]: { ...deployed, [role]: handle.id } });
             await handle.send(assignment, { activeTurnBehavior: "queue" });
             return { text: `Native collaborator ${handle.id} assigned as ${node.role}.`, structuredContent: { agentId: handle.id, role: node.role } };
           }
         }
+        if (manifest) throw new Error(`${role}: reviewed Team session unavailable; resolve Team Health`);
         const child = await paseo.agents.create({
           parent,
           cwd: current.cwd,
@@ -158,11 +175,13 @@ export function createCollaboratorFollowupTool(advertisedTeam: RoleNode[]) {
         const primary = nodeSchema.safeParse(parent.metadata?.[roleConfigKey]).data;
         if (primary) await checkPrimaryPolicy(primary, parent.cwd, paseo);
         const selected = parent.metadata?.[projectTeamKey];
-        const team = selected ? readProjectTeam(parent.cwd) : undefined;
+        const manifest = parentRole === "orchestrator" ? deploymentNodes(parent) : undefined;
+        const team = !manifest && selected ? readProjectTeam(parent.cwd) : undefined;
         if (team && (team.id !== selected || !team.overridden)) throw new Error("Selected project team is unavailable");
-        const node = roleNode(role, team?.nodes ?? readTeam());
+        const node = roleNode(role, manifest ?? team?.nodes ?? readTeam());
         const options = await checkWorkerPolicy(node, parent.cwd, paseo);
-        if (JSON.stringify(node) !== JSON.stringify(advertisedTeam.find(member => member.role === role)) ||
+        if ((!manifest && JSON.stringify(node) !== JSON.stringify(advertisedTeam.find(member => member.role === role))) ||
+          (manifest && z.record(z.string(), z.string()).safeParse(parent.metadata?.[deployedRolesKey]).data?.[role] !== child.id) ||
           JSON.stringify(node) !== JSON.stringify(child.metadata?.[roleConfigKey]) ||
           child.provider !== node.provider || child.model !== node.model ||
           (child.metadata?.[projectTeamKey] ?? null) !== (selected ?? null) ||

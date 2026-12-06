@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { missionDisplayStatus, missionProgress, missionStartBlocker, missionStatus, orderedMissions, type MissionQueue, type MissionWork } from "../shared/mission-state";
+import { missionDisplayStatus, missionProgress, missionStartBlocker, missionStatus, orderedMissions, missionListGroups, type MissionQueue, type MissionWork } from "../shared/mission-state";
 import type { MissionRun } from "../shared/contract";
 
 const objective = { objective: "Review a reference", acceptance: [{ id: "A1", text: "Reference reviewed" }] };
@@ -78,4 +78,24 @@ test("Mission progress counts current confirmed evidence and settled tasks only"
   };
   assert.deepEqual(missionProgress(revised), { verified: 1, criteria: 1, settled: 2, tasks: 3 });
   assert.deepEqual(missionProgress({ ...work, mission: undefined }), { verified: 0, criteria: 0, settled: 0, tasks: 0 });
+});
+
+test("Mission groups keep recent history bounded and Queue in authorized order", () => {
+  const history = Array.from({ length: 1000 }, (_, index) => ({
+    ...work, id: `history-${index}`, status: index % 10 === 0 ? "archived" : "completed",
+    created_at: new Date(2_000_000_000_000 - index * 1000).toISOString(),
+    completed_at: new Date(2_000_000_000_000 + index * 1000).toISOString(),
+  }));
+  const queuedWorks = ["first", "second", "third"].map(id => ({ ...work, id }));
+  const queue: MissionQueue = { entries: ["third", "first", "second"].map(id => ({
+    id: `entry-${id}`, workId: id, title: id, cwd: "/fixture", agentId: "agent", fingerprint: "review", status: "queued",
+  })) };
+  const groups = missionListGroups([...history, ...queuedWorks, work, { ...work, id: "draft", status: "draft" }], [run], queue);
+  assert.deepEqual(groups.execution.map(entry => entry.work.id), [work.id]);
+  assert.deepEqual(groups.queued.map(entry => entry.work.id), ["third", "first", "second"]);
+  assert.deepEqual(groups.other.map(entry => entry.work.id), ["draft"]);
+  assert.equal(groups.recent.length, 5);
+  assert.equal(groups.recent[0].work.id, "history-999");
+  assert.equal(groups.history.length, 1000);
+  assert.equal(groups.history.filter(entry => entry.status === "Archived").length, 100);
 });

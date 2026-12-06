@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { deployedRolesKey, deploymentErrorsKey, deploymentNodesKey, executionAgentKey, pendingDeploymentKey, projectTeamKey, retiredExecutionKey, roleConfigKey, roleKey, teamSchema, type RoleNode, type teamHealthSchema } from "../shared/contract";
-import { readProjectTeam, readTeam, roleNode } from "./core";
+import { deployedRolesKey, deploymentErrorsKey, deploymentNodesKey, deploymentRootKey, deploymentAttemptKey, stagedMissionKey, executionAgentKey, pendingDeploymentKey, projectTeamKey, retiredExecutionKey, roleConfigKey, roleKey, teamSchema, type RoleNode, type teamHealthSchema } from "../shared/contract";
+import { projectIdentity, readProjectTeam, readTeam, roleNode } from "./core";
 import { checkWorkerPolicy, matchesNativeWorkerOptions } from "./permissions";
 import type { PaseoAgent, PaseoApi } from "./paseo-types";
 import { assertStoppedTeam } from "./team-stop";
@@ -11,6 +11,11 @@ const stringMap = z.record(z.string(), z.string());
 
 export function deploymentNodes(root: PaseoAgent) {
   return teamSchema.safeParse(root.metadata?.[deploymentNodesKey]).data;
+}
+
+export function reviewedDeploymentNodes(nodes: RoleNode[]) {
+  return nodes.filter(node => node.role !== "conductor" && node.provider && node.model)
+    .map(node => roleNode(node.role, nodes));
 }
 
 export async function roleHealth(root: PaseoAgent, node: RoleNode, id: string | undefined, required: boolean, paseo: PaseoApi, rootParent?: string): Promise<RoleHealth> {
@@ -82,13 +87,94 @@ export async function inspectTeam(root: PaseoAgent, paseo: PaseoApi, rootParent?
   return { rootId: root.id, partial: roles.some(role => role.status !== "Ready" && role.status !== "Not deployed"), roles };
 }
 
+export async function verifyReviewedTeamReady(rootId: string, nodes: RoleNode[], paseo: PaseoApi, rootParent?: string) {
+  const root = (await paseo.agents.ref(rootId).refresh())?.agent;
+  if (!root || root.archivedAt) throw new Error("Orchestrator unavailable before Mission dispatch");
+  const requested = reviewedDeploymentNodes(nodes);
+  const manifest = deploymentNodes(root);
+  if (!manifest || manifest.length !== requested.length ||
+      requested.some(node => JSON.stringify(manifest.find(member => member.role === node.role)) !== JSON.stringify(node)))
+    throw new Error("Reviewed deployment manifest changed before Mission dispatch");
+  const health = await inspectTeam(root, paseo, rootParent);
+  if (health.partial) throw new Error(`Team not ready: ${health.roles.filter(role => role.status !== "Ready").map(role => `${role.role}: ${role.detail}`).join("; ")}`);
+}
+
+/** Reconcile the native sessions against the reviewed deployment manifest. */
+export async function ensureTeamReady(root: PaseoAgent, nodes: RoleNode[], paseo: PaseoApi, rootParent?: string) {
+  const requested = reviewedDeploymentNodes(nodes);
+  const lead = requested.find(node => node.role === "orchestrator");
+  if (!lead) throw new Error("Configure an Orchestrator before deployment");
+  const manifest = deploymentNodes(root);
+  if (manifest && (manifest.length !== requested.length ||
+      requested.some(node => JSON.stringify(manifest.find(member => member.role === node.role)) !== JSON.stringify(node))))
+    throw new Error("Existing Team differs from the reviewed Team; explicitly deploy a new Team");
+  const rootHealth = await roleHealth(root, lead, root.id, true, paseo, rootParent);
+  if (rootHealth.status !== "Ready") throw new Error(`Orchestrator: ${rootHealth.detail}`);
+  const handle = paseo.agents.ref(root.id);
+  const saved = stringMap.safeParse(root.metadata?.[deployedRolesKey]).data ?? {};
+  // Older executions may have native children but no deployment manifest.
+  let cursor: string | undefined;
+  const children: PaseoAgent[] = [];
+  do {
+    const page = await paseo.agents.list({ filter: { labels: { "paseo.parent-agent-id": root.id }, includeBackground: true }, page: { limit: 100, cursor } });
+    children.push(...page.entries.map(entry => entry.agent));
+    cursor = page.pageInfo.nextCursor ?? undefined;
+  } while (cursor);
+  for (const node of requested.filter(node => node.role !== "orchestrator")) {
+    if (saved[node.role]) continue;
+    const matching = children.filter(child => !child.archivedAt && !child.metadata?.[retiredExecutionKey] &&
+      child.labels?.["paseo.parent-agent-id"] === root.id && child.metadata?.[roleKey] === node.role);
+    if (matching.length > 1) throw new Error(`${node.role}: multiple native sessions; resolve Team Health before starting`);
+    if (matching.length === 1) {
+      const health = await roleHealth(root, node, matching[0].id, true, paseo);
+      if (health.status !== "Ready") throw new Error(`${node.role}: ${health.detail}`);
+      saved[node.role] = matching[0].id;
+    }
+  }
+  await handle.setMetadata({ [deploymentNodesKey]: requested, [deployedRolesKey]: saved });
+  for (const node of requested.filter(node => node.role !== "orchestrator")) {
+    const latest = (await handle.refresh())?.agent;
+    if (!latest) throw new Error("Orchestrator unavailable during deployment");
+    const health = await roleHealth(latest, node, stringMap.safeParse(latest.metadata?.[deployedRolesKey]).data?.[node.role], true, paseo);
+    if (health.status !== "Ready") {
+      // Missing roles can be added without replacing a mismatched existing team.
+      if (health.status === "Missing" || health.status === "Failed") {
+        try { await recoverRole(latest, node, paseo); }
+        catch { /* recoverRole records the role-specific failure for the final health check. */ }
+      }
+    }
+  }
+  const latest = (await handle.refresh())?.agent;
+  if (!latest) throw new Error("Orchestrator unavailable after deployment");
+  const health = await inspectTeam(latest, paseo, rootParent);
+  if (health.partial) throw new Error(`Partial deployment: ${health.roles.filter(role => role.status !== "Ready").map(role => `${role.role}: ${role.detail}`).join("; ")}`);
+  return latest;
+}
+
 export async function resolveHealthRoot(agent: PaseoAgent, paseo: PaseoApi) {
   if (agent.metadata?.[roleKey] === "orchestrator") return agent;
   if (agent.metadata?.[roleKey] !== "conductor") throw new Error("Select a Ramblings Conductor or Orchestrator");
-  const id = agent.metadata?.[pendingDeploymentKey] ?? agent.metadata?.[executionAgentKey];
+  let id = agent.metadata?.[pendingDeploymentKey] ?? agent.metadata?.[executionAgentKey];
+  if (!agent.metadata?.[pendingDeploymentKey]) {
+    // Native creation can succeed before the Conductor's pointer write.
+    const candidates: PaseoAgent[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await paseo.agents.list({ filter: { labels: { "paseo.parent-agent-id": agent.id }, includeBackground: true }, page: { limit: 100, cursor } });
+      candidates.push(...page.entries.map(entry => entry.agent).filter(candidate =>
+        candidate.id !== id && !candidate.archivedAt && !candidate.metadata?.[retiredExecutionKey] &&
+        candidate.labels?.["paseo.parent-agent-id"] === agent.id &&
+        candidate.metadata?.[roleKey] === "orchestrator" &&
+        (candidate.metadata?.[stagedMissionKey] || candidate.metadata?.[deploymentAttemptKey]) &&
+        projectIdentity(candidate.cwd).id === projectIdentity(agent.cwd).id));
+      cursor = page.pageInfo.nextCursor ?? undefined;
+    } while (cursor);
+    if (candidates.length > 1) throw new Error("Multiple partial deployments found; resolve the associated teams");
+    if (candidates.length === 1) id = candidates[0].id;
+  }
   if (typeof id !== "string") return undefined;
   const root = (await paseo.agents.ref(id).refresh())?.agent;
-  if (!root || root.metadata?.[retiredExecutionKey] || root.cwd !== agent.cwd ||
+  if (!root || (root.metadata?.[retiredExecutionKey] && agent.metadata?.[pendingDeploymentKey] !== root.id) || projectIdentity(root.cwd).id !== projectIdentity(agent.cwd).id ||
       root.metadata?.[roleKey] !== "orchestrator" || root.labels?.["paseo.parent-agent-id"] !== agent.id)
     throw new Error("Associated implementation session is unavailable or inconsistent");
   return root;
@@ -121,7 +207,7 @@ export async function recoverRole(root: PaseoAgent, node: RoleNode, paseo: Paseo
         parent: lead, title: node.role,
         idempotencyKey: !id && deploymentNodes(root) ? `ramblings-deploy:${root.id}:${node.role}:initial` : `ramblings-role-recover:${root.id}:${node.role}:${id ?? "initial"}`,
         config: { provider: `${node.provider}/${node.model}`, ...(node.modeId ? { modeId: node.modeId } : {}) },
-        metadata: { [roleKey]: node.role, [roleConfigKey]: node, ...(root.metadata?.[projectTeamKey] ? { [projectTeamKey]: root.metadata[projectTeamKey] } : {}) },
+        metadata: { [roleKey]: node.role, [roleConfigKey]: node, [deploymentRootKey]: root.id, ...(root.metadata?.[projectTeamKey] ? { [projectTeamKey]: root.metadata[projectTeamKey] } : {}) },
       });
       replacementId = child.id;
     }

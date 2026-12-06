@@ -71,3 +71,18 @@ export function orderedMissions(works: MissionWork[], run?: MissionRun | Mission
     .sort((a, b) => priority(a.status) - priority(b.status) ||
       (Date.parse(b.work.created_at ?? "") || 0) - (Date.parse(a.work.created_at ?? "") || 0));
 }
+
+export function missionListGroups(works: MissionWork[], runs: MissionRun[], queue?: MissionQueue) {
+  const entries = orderedMissions(works, runs).map(entry => ({ ...entry, status: missionDisplayStatus(entry.work, runs, queue) }));
+  const execution = entries.filter(entry => ["Running", "Cancellation pending", "Paused", "Waiting for permission", "Permission denied", "Runtime failure", "Blocked", "Waiting for user verification", "User verification failed"].includes(entry.status));
+  const queued = (queue?.entries ?? []).flatMap(item => {
+    const entry = entries.find(candidate => candidate.work.id === item.workId);
+    return entry && ["Queued", "Dispatching", "Needs review"].includes(entry.status) ? [entry] : [];
+  });
+  const history = entries.filter(entry => ["Completed", "Archived"].includes(entry.status))
+    .sort((a, b) => (Date.parse(b.work.completed_at ?? b.work.updated_at ?? b.work.created_at ?? "") || 0) -
+      (Date.parse(a.work.completed_at ?? a.work.updated_at ?? a.work.created_at ?? "") || 0));
+  const grouped = new Set([...execution, ...queued, ...history].map(entry => entry.work.id));
+  return { execution, queued, other: entries.filter(entry => !grouped.has(entry.work.id)),
+    recent: history.filter(entry => entry.status === "Completed").slice(0, 5), history };
+}

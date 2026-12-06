@@ -283,8 +283,9 @@ session snapshots (identity, parent/workspace, model, mode, policy and readiness
 Partial deployments preserve successful sessions and expose per-role recovery;
 an archived worker is recreated only through an explicit recovery action or
 ordinary authorized delegation. Closed matching workers can be reopened.
-Missing optional on-demand roles are shown as not deployed. Abandoning a
-partial attempt retains its native sessions and history.
+Every configured execution role in the reviewed team must be idle and ready
+before the first Mission prompt. Deployment does not assign tasks to workers.
+Abandoning a partial attempt retains its native sessions and history.
 Start explicitly to resume from that evidence.
 Archived links are not reused. The Orchestrator can assign work to an idle deployed
 collaborator; Conductor advisory requests create native children in its own
@@ -379,16 +380,29 @@ interrupt the active turn and verify the resulting native state.
 
 Open **Review Mission / Plan** to review the objective, document, checkout and
 team. Confirming a proposal does not authorize execution. **Add to Queue**
-authorizes the displayed confirmed Mission and Plan with the selected team.
+authorizes the displayed confirmed Mission and Plan, preferring the existing
+compatible team. **Queue with New Team** explicitly authorizes an independent
+team when the entry reaches the head. An incompatible existing team requires
+recovery or explicit new-team authorization. The reviewed execution roster
+governs native deployment and subsequent collaborator assignments.
 The project queue is persisted outside the repository, with FIFO ordering,
-reordering, removal, pause and explicit resume.
+atomic drag reordering (or Move up/down), removal, pause and explicit resume.
+Undispatched entries can also be removed from their Mission detail.
+
+Desktop Review opens over the current workspace with a scrolling body and
+fixed actions; narrow screens use the full-page review. The default Mission
+list separates Execution, Queue and five recent completions. View history
+opens paginated completed and archived records.
 
 Before dispatch, the server rechecks the authorization and native execution
 state. Changed objectives, plans or team configuration require a fresh review.
 Completed, blocked and user-verification boundaries allow the next authorized
-Mission only after native work stops. Permission requests wait; denial, manual
-pause/cancel and uncertain failures pause the queue. Dirty target checkouts
-also pause dispatch without modifying Git state.
+Mission only after native work stops. An unfinished Mission retains its team;
+choose **Queue with New Team** for a successor in that case. Permission requests wait; denial, manual
+pause/cancel and uncertain failures pause the queue. Ordinary tracked, staged
+and untracked changes remain in the checkout and do not block dispatch.
+Unresolved Git conflicts pause dispatch without modifying Git state. A queue
+paused by the former dirty-checkout rule can be resumed without committing.
 
 After a plugin or daemon restart, queued entries remain saved but require
 explicit **Resume Queue**. An uncertain dispatch is reconciled against native

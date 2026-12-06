@@ -64,7 +64,6 @@ export function MissionReviewScreen({ theme, host, params, navigation, layout }:
   const rpcExecutions = useRpc(missionExecutionsRpc);
   const rpcPreference = useRpc(missionPreferenceRpc);
   const cache = useQueryClient();
-  const [freshSession, setFreshSession] = useState(false);
   const [reviewed, setReviewed] = useState<Review | null>(null);
   const [error, setError] = useState("");
   const reviewQuery = useQuery({
@@ -95,11 +94,11 @@ export function MissionReviewScreen({ theme, host, params, navigation, layout }:
   const role = agent?.metadata[roleKey];
   const idle = role === "conductor" ? agent?.status === "idle" : ["idle", "closed", "error"].includes(agent?.status ?? "");
   const action = useMutation({
-    mutationFn: async (kind: "confirm" | "start" | "queue") => {
+    mutationFn: async (kind: "confirm" | "start" | "queue" | "queue-new") => {
       if (!reviewed) throw new Error("Review the Mission first");
       const { work, fingerprint } = reviewed;
-      if (kind === "queue") {
-        await rpcQueue({ agentId, action: { kind: "add", workId, fingerprint, freshSession } });
+      if (kind === "queue" || kind === "queue-new") {
+        await rpcQueue({ agentId, action: { kind: "add", workId, fingerprint, freshSession: kind === "queue-new" } });
         return;
       }
       const separate = role === "conductor" || !!ownRun && (ownRun.workId !== workId || agent?.status === "closed" || agent?.status === "error") ||
@@ -136,9 +135,7 @@ export function MissionReviewScreen({ theme, host, params, navigation, layout }:
         <MissionReviewDetails work={reviewed.work} review={reviewed} theme={theme} />
         <Text style={muted}>Execution · {preference.data ? "Automatic continuation enabled" : "One turn at a time"}</Text>
         {proposal ? <Text style={muted}>Confirming replaces the current objective and clears previous acceptance evidence. Execution requires separate authorization.</Text> :
-          <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: freshSession }} onPress={() => setFreshSession(value => !value)}>
-            <Text style={text}>{freshSession ? "☑" : "☐"} Use a new session for this queued Mission (existing unfinished Mission sessions are retained)</Text>
-          </Pressable>}
+          <Text style={muted}>Add to Queue reuses a compatible team. Queue with New Team explicitly authorizes a new team when this Mission reaches the queue head.</Text>}
       </ScrollView>
       {error ? <Text style={{ color: theme.colors.statusDanger }}>{error}</Text> : null}
       {!proposal && reviewed.blocker ? <Text style={muted}>{reviewed.blocker}</Text> : null}
@@ -148,6 +145,7 @@ export function MissionReviewScreen({ theme, host, params, navigation, layout }:
         {proposal ? button("Confirm", () => action.mutate("confirm"), unavailable || !idle || sameRunning) : <>
           {button("Start now", () => action.mutate("start"), unavailable || !idle || !!busy || !!reviewed.blocker || matching.length > 1)}
           {button("Add to Queue", () => action.mutate("queue"), unavailable || !!reviewed.blocker || sameRunning)}
+          {button("Queue with New Team", () => action.mutate("queue-new"), unavailable || !!reviewed.blocker || sameRunning)}
         </>}
       </View>
     </> : <>

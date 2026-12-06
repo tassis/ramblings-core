@@ -10,6 +10,9 @@ export const missionRunKey = "ramblings-paseo.mission-run";
 export const executionAgentKey = "ramblings-paseo.execution-agent";
 export const deployedRolesKey = "ramblings-paseo.deployed-roles";
 export const deploymentNodesKey = "ramblings-paseo.deployment-nodes";
+export const executionTeamKey = "ramblings-paseo.execution-team";
+export const deploymentRootKey = "ramblings-paseo.deployment-root";
+export const stagedMissionKey = "ramblings-paseo.staged-mission";
 export const deploymentErrorsKey = "ramblings-paseo.deployment-errors";
 export const pendingDeploymentKey = "ramblings-paseo.pending-deployment";
 export const deploymentAttemptKey = "ramblings-paseo.deployment-attempt";
@@ -305,6 +308,8 @@ export const workSchema = z.object({
   status: z.string(),
   revision: z.number(),
   created_at: z.string().optional(),
+  updated_at: z.string().optional(),
+  completed_at: z.string().optional(),
   worktree: z.string().optional(),
   mission: z
     .object({
@@ -371,6 +376,7 @@ export const missionQueueRpc = defineRpc({
       z.object({ kind: z.literal("read") }),
       z.object({ kind: z.literal("add"), workId: z.string(), fingerprint: z.string(), freshSession: z.boolean().optional() }),
       z.object({ kind: z.enum(["remove", "up", "down"]), entryId: z.string() }),
+      z.object({ kind: z.literal("reorder"), expectedEntryIds: z.array(z.string()), entryIds: z.array(z.string()) }),
       z.object({ kind: z.enum(["pause", "resume"]) }),
     ]),
   }),

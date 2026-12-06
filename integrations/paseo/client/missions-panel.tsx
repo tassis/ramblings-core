@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { MissionRun } from "../shared/contract";
-import { missionDisplayStatus, missionProgress, orderedMissions, type MissionQueue, type MissionWork } from "../shared/mission-state";
+import { missionDisplayStatus, missionProgress, missionListGroups, type MissionQueue, type MissionWork } from "../shared/mission-state";
 
 export function statusColor(status: string, theme: PluginTheme) {
   if (["Running", "Completed"].includes(status)) return theme.colors.statusSuccess;
@@ -36,22 +36,34 @@ export function MissionDetailHeader({ work, runs, queue, theme }: {
   </View>;
 }
 
-export function MissionList({ works, runs, boundWork, theme, onSelect, queue }: {
+export function MissionList({ works, runs, boundWork, theme, onSelect, queue, filter, historyPage, setFilter, setHistoryPage }: {
   works: MissionWork[];
   runs: MissionRun[];
   boundWork: unknown;
   theme: PluginTheme;
   onSelect: (id: string) => void;
   queue?: MissionQueue;
+  filter: string;
+  historyPage: number;
+  setFilter: (filter: string) => void;
+  setHistoryPage: (page: number) => void;
 }) {
-  const [filter, setFilter] = useState("All");
-  const entries = orderedMissions(works, runs).map(entry => ({ ...entry, status: missionDisplayStatus(entry.work, runs, queue) }));
-  const next = entries.find(entry => entry.status === "Ready");
-  const visible = entries.filter(({ status }) => filter === "All" ||
-    (filter === "Active" && ["Running", "Ready", "Queued", "Dispatching", "Needs review", "Paused", "Blocked", "Cancellation pending", "Waiting for permission", "Permission denied", "Runtime failure", "Waiting for user verification", "User verification failed"].includes(status)) ||
-    (filter === "Draft" && ["Draft", "Needs discussion"].includes(status)) ||
-    (filter === "Closed" && ["Completed", "Archived", "Cancelled"].includes(status)));
+  const groups = missionListGroups(works, runs, queue);
+  const next = groups.other.find(entry => entry.status === "Ready");
+  const drafts = groups.other.filter(entry => ["Draft", "Needs discussion"].includes(entry.status));
+  const active = groups.other.filter(entry => !["Draft", "Needs discussion"].includes(entry.status));
+  const pageSize = 25;
+  const lastPage = Math.max(0, Math.ceil(groups.history.length / pageSize) - 1);
+  const page = Math.min(historyPage, lastPage);
   const muted = { color: theme.colors.foregroundMuted };
+  const showFilter = (value: string) => { setFilter(value); setHistoryPage(0); };
+  const sections = filter === "Closed" ? [{ title: "History", entries: groups.history.slice(page * pageSize, (page + 1) * pageSize) }] :
+    filter === "Draft" ? [{ title: "Drafts", entries: drafts }] : [
+      { title: "Execution", entries: groups.execution },
+      { title: "Queue", entries: groups.queued },
+      { title: "Other missions", entries: filter === "Active" ? active : groups.other },
+      ...(filter === "All" ? [{ title: "Recent completed", entries: groups.recent }] : []),
+    ];
   return <View style={{ gap: 8 }}>
     {next ? <Pressable accessibilityRole="button" onPress={() => onSelect(next.work.id)}>
       <Text style={{ color: theme.colors.accent }}>Next ready: {next.work.title} ›</Text>
@@ -59,11 +71,14 @@ export function MissionList({ works, runs, boundWork, theme, onSelect, queue }: 
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
       {["All", "Active", "Draft", "Closed"].map(value => <Pressable key={value}
         accessibilityRole="button" accessibilityState={{ selected: filter === value }}
-        onPress={() => setFilter(value)} style={{ padding: 7, borderRadius: 6, backgroundColor: filter === value ? theme.colors.surface2 : theme.colors.surface1 }}>
+        onPress={() => showFilter(value)} style={{ padding: 7, borderRadius: 6, backgroundColor: filter === value ? theme.colors.surface2 : theme.colors.surface1 }}>
         <Text style={{ color: theme.colors.foreground }}>{value}</Text>
       </Pressable>)}
     </View>
-    {visible.map(({ work, status }) => {
+    {sections.map(({ title, entries }) => <View key={title} style={{ gap: 8 }}>
+      <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontWeight: "600" }}>{title}</Text>
+      {!entries.length ? <Text style={muted}>No missions in this section.</Text> : null}
+      {entries.map(({ work, status }) => {
       const { tasks: total, settled } = missionProgress(work);
       const color = statusColor(status, theme);
       return <Pressable key={work.id} accessibilityRole="button" onPress={() => onSelect(work.id)}
@@ -78,8 +93,14 @@ export function MissionList({ works, runs, boundWork, theme, onSelect, queue }: 
         </> : null}
         <Text style={muted}>{runs.some(run => run.workId === work.id) ? "Orchestrator" : boundWork === work.id ? "Bound to current agent" : "Unassigned"}</Text>
       </Pressable>;
-    })}
-    {!visible.length ? <Text style={muted}>No missions in this view.</Text> : null}
+      })}
+    </View>)}
+    {filter === "All" ? <Pressable accessibilityRole="button" onPress={() => showFilter("Closed")}><Text style={{ color: theme.colors.accent }}>View history ({groups.history.length}) ›</Text></Pressable> : null}
+    {filter === "Closed" ? <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+      <Pressable accessibilityRole="button" disabled={page === 0} onPress={() => setHistoryPage(page - 1)} style={{ opacity: page === 0 ? 0.4 : 1 }}><Text style={{ color: theme.colors.accent }}>Previous</Text></Pressable>
+      <Text style={muted}>Page {page + 1} of {lastPage + 1}</Text>
+      <Pressable accessibilityRole="button" disabled={page === lastPage} onPress={() => setHistoryPage(page + 1)} style={{ opacity: page === lastPage ? 0.4 : 1 }}><Text style={{ color: theme.colors.accent }}>Next</Text></Pressable>
+    </View> : null}
   </View>;
 }
 

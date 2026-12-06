@@ -10,6 +10,10 @@ import {
   roleOptOutKey,
   isManagedPrimary,
   roleConfigKey,
+  deploymentRootKey,
+  deploymentNodesKey,
+  executionTeamKey,
+  teamSchema,
   nodeSchema,
   workKey,
   teamRpc,
@@ -217,16 +221,26 @@ export default function contribute(server: PluginServerContext) {
       ? readProjectTeam(request.config.cwd)
       : undefined;
     if (
-      projectTeam && selectedTeam &&
+      projectTeam && selectedTeam && !request.metadata?.[deploymentRootKey] &&
       (selectedTeam.id !== projectTeam || !selectedTeam.overridden)
     )
       throw new Error(
         "Selected Ramblings team belongs to a different project or no longer exists",
       );
     const customConductor = role === "conductor" && !supportedProviders.includes(request.config.provider);
+    const deploymentRoot = request.metadata?.[deploymentRootKey];
+    let deploymentTeam: RoleNode[] | undefined;
+    if (typeof deploymentRoot === "string") {
+      const root = (await context.paseo.agents.ref(deploymentRoot).refresh())?.agent;
+      if (!root || root.archivedAt || root.metadata?.[roleKey] !== "orchestrator" ||
+          root.cwd !== request.config.cwd || root.workspaceId !== request.workspaceId ||
+          (root.metadata?.[projectTeamKey] ?? null) !== (projectTeam ?? null))
+        throw new Error("Reviewed deployment root is unavailable or inconsistent");
+      deploymentTeam = teamSchema.parse(root.metadata?.[deploymentNodesKey]);
+    }
     const node = role === "conductor"
       ? conductorNode(request.config.provider, request.config.model ?? "", customConductor)
-      : roleNode(role, selectedTeam?.nodes);
+      : roleNode(role, deploymentTeam ?? selectedTeam?.nodes);
     const expected = request.metadata?.[roleConfigKey];
     if (expected !== undefined && JSON.stringify(nodeSchema.parse(expected)) !== JSON.stringify(node))
       throw new Error("Role configuration changed during agent creation; refresh the team");
@@ -273,7 +287,8 @@ export default function contribute(server: PluginServerContext) {
     const saved = request.metadata[roleConfigKey];
     const projectTeam = request.metadata[projectTeamKey];
     const selectedTeam = projectTeam ? readProjectTeam(request.cwd) : undefined;
-    if (selectedTeam && (selectedTeam.id !== projectTeam || !selectedTeam.overridden))
+    if (selectedTeam && (selectedTeam.id !== projectTeam || !selectedTeam.overridden) &&
+        !request.metadata[executionTeamKey] && !request.metadata[deploymentNodesKey] && !request.metadata[deploymentRootKey])
       throw new Error("Selected Ramblings project team is unavailable");
     const node = role === "conductor"
       ? conductorNode(request.provider, saved === undefined ? "" : nodeSchema.parse(saved).model, !supportedProviders.includes(request.provider))
@@ -318,7 +333,10 @@ export default function contribute(server: PluginServerContext) {
     if (wrap && request.wrap && JSON.stringify(wrap) !== JSON.stringify(request.wrap))
       throw new Error("Conflicting execution wrappers; refusing isolated worker launch");
     const workId = request.metadata[workKey];
-    const nodes = selectedTeam?.nodes ?? readTeam();
+    const snapshot = role === "orchestrator"
+      ? teamSchema.safeParse(request.metadata[executionTeamKey] ?? request.metadata[deploymentNodesKey]).data
+      : undefined;
+    const nodes = snapshot ?? selectedTeam?.nodes ?? readTeam();
     return {
       ...request,
       ...(wrap ? { wrap } : {}),
