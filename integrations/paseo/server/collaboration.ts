@@ -1,8 +1,9 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { deployedRolesKey, retiredExecutionKey, projectTeamKey, roleKey, roleConfigKey, nodeSchema, type RoleNode } from "../shared/contract";
+import { deployedRolesKey, retiredExecutionKey, projectTeamKey, roleKey, roleConfigKey, missionRunKey, missionRunSchema, nodeSchema, type RoleNode } from "../shared/contract";
 import { readProjectTeam, readTeam, roleNode } from "./core";
 import { checkPrimaryPolicy, checkWorkerPolicy, matchesNativeWorkerOptions } from "./permissions";
+import { teamKey, teamSerial, teamStopping } from "./team-stop";
 
 export function createCollaborationTool(advertisedTeam: RoleNode[]) {
   return defineAgentTool({
@@ -14,9 +15,12 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
       assignment: z.string().trim().min(1),
     }),
     async execute({ role, title, assignment }, { agent, paseo }) {
-      try {
+      return teamSerial(teamKey(agent), async () => {
+       try {
         const parent = paseo.agents.ref(agent.id);
         const current = (await parent.refresh())?.agent;
+        if (teamStopping(teamKey(agent)) || missionRunSchema.safeParse(current?.metadata?.[missionRunKey]).data?.status === "cancelled")
+          throw new Error("Mission cancelled; resume explicitly before delegating");
         const parentRole = current?.metadata?.[roleKey];
         if (!current || current.archivedAt || (parentRole !== "orchestrator" && parentRole !== "conductor"))
           throw new Error("Select a Ramblings Conductor or Orchestrator role first");
@@ -90,9 +94,10 @@ export function createCollaborationTool(advertisedTeam: RoleNode[]) {
         if (parentRole === "orchestrator")
           await parent.setMetadata({ [deployedRolesKey]: { ...deployed, [role]: child.id } });
         return { text: `Native collaborator ${child.id} created for ${node.role}.`, structuredContent: { agentId: child.id, role: node.role } };
-      } catch (error) {
-        return { isError: true, text: String(error) };
-      }
+       } catch (error) {
+         return { isError: true, text: String(error) };
+       }
+      });
     },
 });
 }
@@ -103,8 +108,11 @@ export function createCollaboratorFollowupTool(advertisedTeam: RoleNode[]) {
     description: "Give a bounded follow-up to one of your idle, configured Ramblings collaborator sessions.",
     input: z.object({ agentId: z.string().min(1), assignment: z.string().trim().min(1) }),
     async execute({ agentId, assignment }, { agent, paseo }) {
-      try {
+      return teamSerial(teamKey(agent), async () => {
+       try {
         const parent = (await paseo.agents.ref(agent.id).refresh())?.agent;
+        if (teamStopping(teamKey(agent)) || missionRunSchema.safeParse(parent?.metadata?.[missionRunKey]).data?.status === "cancelled")
+          throw new Error("Mission cancelled; resume explicitly before delegating");
         const handle = paseo.agents.ref(agentId);
         const child = (await handle.refresh())?.agent;
         const parentRole = parent?.metadata?.[roleKey];
@@ -135,7 +143,8 @@ export function createCollaboratorFollowupTool(advertisedTeam: RoleNode[]) {
         if (queue.held || queue.items.length) throw new Error("Resolve the collaborator queue first");
         await handle.send(assignment, { activeTurnBehavior: "queue" });
         return { text: `Follow-up assigned to ${role}.`, structuredContent: { agentId, role } };
-      } catch (error) { return { isError: true, text: String(error) }; }
+       } catch (error) { return { isError: true, text: String(error) }; }
+      });
     },
   });
 }

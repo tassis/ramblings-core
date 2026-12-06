@@ -1,0 +1,135 @@
+import type { PaseoApi, PaseoAgent } from "./paseo-types";
+import { roleKey } from "../shared/contract";
+
+const locks = new Map<string, Promise<unknown>>();
+const stopping = new Set<string>();
+
+export function teamKey(agent: Pick<PaseoAgent, "id">) {
+  return `team:${agent.id}`;
+}
+
+export function teamStopping(key: string) {
+  return stopping.has(key);
+}
+
+export function beginTeamStop(key: string) {
+  stopping.add(key);
+}
+
+export function endTeamStop(key: string) {
+  stopping.delete(key);
+}
+
+export function teamSerial<T>(key: string, operation: () => Promise<T>): Promise<T> {
+  const next = (locks.get(key) ?? Promise.resolve()).catch(() => {}).then(operation);
+  locks.set(key, next);
+  void next.finally(() => {
+    if (locks.get(key) === next) locks.delete(key);
+  }).catch(() => {});
+  return next;
+}
+
+function retryable(error: unknown) {
+  return `Retryable native team stop failure: ${String(error)}`;
+}
+
+/**
+ * Stop only the requested native team. Sessions are reloaded, not archived;
+ * unrelated agents and sessions are never touched.
+ */
+export async function stopNativeTeam(root: PaseoAgent, paseo: PaseoApi) {
+  const failures: string[] = [];
+  const ids = new Set([root.id]);
+  const parents = [root.id];
+  const discover = async () => {
+    for (let index = 0; index < parents.length; index++) {
+      let cursor: string | undefined;
+      do {
+        const page = await paseo.agents.list({
+          filter: { labels: { "paseo.parent-agent-id": parents[index] }, includeBackground: true },
+          page: { limit: 100, cursor },
+        });
+        for (const entry of page.entries) {
+          const child = entry.agent;
+          if (child.id === root.id || child.archivedAt || ids.has(child.id)) continue;
+          const role = child.metadata?.[roleKey];
+          if (role === "conductor" || role === "orchestrator") continue;
+          if (child.labels?.["paseo.parent-agent-id"] !== parents[index]) continue;
+          ids.add(child.id);
+          parents.push(child.id);
+        }
+        cursor = page.pageInfo.nextCursor ?? undefined;
+      } while (cursor);
+    }
+  };
+  try {
+    await discover();
+  } catch (error) {
+    failures.push(`descendant discovery: ${String(error)}`);
+  }
+  const processed = new Set<string>();
+  for (;;) {
+    for (const id of ids) {
+      if (processed.has(id)) continue;
+      processed.add(id);
+      const handle = paseo.agents.ref(id);
+      let current;
+      try {
+        current = (await handle.refresh())?.agent;
+        if (!current) throw new Error("agent is unavailable");
+        if (current.archivedAt) continue;
+      } catch (error) {
+        failures.push(`${id}: refresh: ${String(error)}`);
+        continue;
+      }
+      const attempt = async (label: string, operation: () => Promise<void>) => {
+        try { await operation(); } catch (error) { failures.push(`${id}: ${label}: ${String(error)}`); }
+      };
+      for (const permission of [...current.pendingPermissions]) {
+        await attempt(`deny permission ${permission.id}`, () => handle.respondToPermission({
+          requestId: permission.id,
+          response: { behavior: "deny", interrupt: true, message: "Native team cancellation requested" },
+        }));
+      }
+      let items: Awaited<ReturnType<typeof handle.backgroundWork.list>> = [];
+      await attempt("list background work", async () => { items = await handle.backgroundWork.list(); });
+      for (const item of [...items]) {
+        await attempt(`stop background work ${item.id}`, async () => {
+          if (item.canStop === false) throw new Error("background work is not stoppable");
+          await handle.backgroundWork.stop(item);
+        });
+      }
+      let queue: Awaited<ReturnType<typeof handle.queue.list>> | undefined;
+      await attempt("list queue", async () => { queue = await handle.queue.list(); });
+      for (const item of [...(queue?.items ?? [])]) {
+        await attempt(`withdraw queue item ${item.id}`, async () => {
+          try { await handle.queue.withdraw(item.id); }
+          catch (error) {
+            const remaining = await handle.queue.list();
+            if (remaining.items.some(candidate => candidate.id === item.id)) throw error;
+          }
+        });
+      }
+      if (current.status === "running" || current.activeTurn)
+        await attempt("reload foreground", () => handle.reload().then(() => undefined));
+      await attempt("verify stopped", async () => {
+        const verified = (await handle.refresh())?.agent;
+        if (!verified) throw new Error("agent disappeared during native team stop");
+        const remainingBackground = await handle.backgroundWork.list();
+        const remainingQueue = await handle.queue.list();
+        if (!["idle", "closed", "error"].includes(verified.status) || verified.activeTurn ||
+            verified.pendingPermissions.length || remainingBackground.length || remainingQueue.items.length)
+          throw new Error("native work remains after stop");
+      });
+    }
+    const before = ids.size;
+    try {
+      await discover();
+    } catch (error) {
+      failures.push(`descendant discovery: ${String(error)}`);
+    }
+    if (ids.size === before) break;
+    // Newly discovered descendants are processed on the next pass.
+  }
+  if (failures.length) throw new Error(retryable(failures.join("; ")));
+}

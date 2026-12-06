@@ -286,10 +286,19 @@ rules. A pending objective proposal, failed turn, blocked remaining tasks,
 or two consecutive turns without recorded progress pauses continuation.
 The agent can also explicitly report a blocker using `ramblings_pause_mission`.
 
-**Pause after current turn** and **Cancel continuation** stop subsequent
-automatic turns and withdraw the pending plugin continuation if still queued.
-They do not interrupt an already running native turn;
-use Paseo's native stop control for that. A paused run can be started again
+**Pause after current turn** stops subsequent automatic turns and withdraws
+the pending plugin continuation if still queued. It does not interrupt an
+already running native turn.
+**Cancel Mission** stops continuation and requests interruption of the
+Orchestrator and its execution descendants, including background work.
+It withdraws pending messages on the execution team, denies pending
+permissions, stops reported background work and interrupts running native
+sessions through the public reload API. It preserves their sessions and
+the Work Item. If any stop or cleanup
+cannot be confirmed, the panel reports cancellation pending and offers a
+retry. Paseo currently exposes no atomic queue-hold and team-stop operation;
+the integration serializes its own delegation and continuation and checks
+native state after stopping. A paused run can be started again
 after resolving its reason. Discuss changes in the native composer while paused,
 propose a revised Mission, confirm it in the panel, then explicitly resume.
 An externally confirmed revision also pauses at the next turn boundary.
@@ -301,16 +310,16 @@ daemon/plug-in interruption leaves an old run marked running, choose
 Core completion or pauses the run, withdrawing its specific queued continuation
 if present. Inspect the session, reopen it if required, then explicitly resume.
 An old runtime's turn completion never automatically starts another turn.
-If native queue cleanup fails, the panel exposes **Retry continuation cleanup**;
+If native queue cleanup fails, the panel exposes **Retry continuation cleanup**
+for a paused run or **Retry cancellation** for a cancelled run;
 starting, confirming or rebinding work is disabled until cleanup succeeds.
 Pause, cancel, recovery and cleanup controls remain available from native
 execution metadata even if Core work records cannot be loaded.
 If another native message or turn is pending at the continuation boundary,
 execution pauses for review rather than assuming another completion event.
 An idle stranded run can also be recovered explicitly.
-An already delivered native message cannot be withdrawn; use Paseo's Stop
-control if immediate interruption is needed. Pending native permissions remain
-under the user's control.
+An already delivered native message cannot be withdrawn; cancellation must
+interrupt the active turn and verify the resulting native state.
 
 ## Configured collaborators
 

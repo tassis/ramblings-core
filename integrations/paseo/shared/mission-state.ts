@@ -18,6 +18,7 @@ export function missionStartBlocker(work: MissionWork) {
 }
 
 export function missionStatus(work: MissionWork, run?: MissionRun) {
+  if (run?.workId === work.id && run.status === "cancelled" && run.cleanupPending) return "Cancellation pending";
   if (work.status === "completed") return "Completed";
   if (work.status === "archived") return "Archived";
   if (run?.workId === work.id && run.status === "running") return "Running";
@@ -30,7 +31,7 @@ export function missionStatus(work: MissionWork, run?: MissionRun) {
 }
 
 export function orderedMissions(works: MissionWork[], run?: MissionRun) {
-  const priority = (status: string) => status === "Running" ? 0 :
+  const priority = (status: string) => ["Running", "Cancellation pending"].includes(status) ? 0 :
     ["Completed", "Archived", "Cancelled"].includes(status) ? 2 : 1;
   return works.map(work => ({ work, status: missionStatus(work, run) }))
     .sort((a, b) => priority(a.status) - priority(b.status) ||

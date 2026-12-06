@@ -30,6 +30,7 @@ test("Mission readiness distinguishes proposals, terminal items and matching exe
   assert.equal(missionStatus(work, run), "Running");
   assert.equal(missionStatus(work, { ...run, status: "paused" }), "Paused");
   assert.equal(missionStatus(work, { ...run, status: "cancelled" }), "Cancelled");
+  assert.equal(missionStatus(work, { ...run, status: "cancelled", cleanupPending: true }), "Cancellation pending");
   for (const status of ["completed", "archived"]) {
     const terminal = { ...work, status };
     assert.ok(missionStartBlocker(terminal));

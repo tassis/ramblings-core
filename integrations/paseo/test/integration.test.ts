@@ -96,8 +96,16 @@ test("Mission continuation requests another turn only for the active run", async
   let withdrawFailure = false;
   let sendFailure = false;
   let metadataFailure = false;
+  let reloads = 0;
   const handle = {
+    current: () => agent,
     refresh: async () => ({ agent }),
+    reload: async () => {
+      reloads++;
+      agent.status = "idle";
+      return { agent };
+    },
+    backgroundWork: { list: async () => [], stop: async () => {} },
     setMetadata: async (patch: Record<string, unknown>) => {
       if (metadataFailure) throw new Error("Native metadata unavailable");
       Object.assign(metadata, patch);
@@ -122,7 +130,10 @@ test("Mission continuation requests another turn only for the active run", async
   const otherAgents: { agent: any }[] = [];
   const context = { paseo: { agents: {
     ref: () => handle,
-    list: async () => ({ entries: [{ agent }, ...otherAgents], pageInfo: {} }),
+    list: async (options?: any) => ({
+      entries: options?.filter?.labels?.["paseo.parent-agent-id"] ? [] : [{ agent }, ...otherAgents],
+      pageInfo: {},
+    }),
   } } };
   const hooks = new Map<string, (payload: any, context: any) => Promise<any>>();
   let control!: (payload: any, context: any) => Promise<MissionRun>;
@@ -166,6 +177,7 @@ test("Mission continuation requests another turn only for the active run", async
     await after(turn, context);
     assert.equal(messages.length, 2);
     assert.equal(await preference({ cwd: project, enabled: false }, context), false);
+    assert.equal(reloads, 0);
     await finish({ ...turn, turnId: "turn-2" });
     assert.equal((metadata[missionRunKey] as MissionRun).status, "paused");
     assert.match((metadata[missionRunKey] as MissionRun).reason!, /Auto execution is off/);
@@ -177,8 +189,8 @@ test("Mission continuation requests another turn only for the active run", async
     assert.equal((metadata[missionRunKey] as MissionRun).id, restarted.id);
     queued.push({ id: restarted.continuationMessageId! }, { id: "human-message" });
     await control({ agentId: agent.id, action: "cancel" }, context);
-    assert.deepEqual(withdrawn, [restarted.continuationMessageId]);
-    assert.deepEqual(queued, [{ id: "human-message" }]);
+    assert.deepEqual(withdrawn.sort(), [restarted.continuationMessageId!, "human-message"].sort());
+    assert.equal(queued.length, 0);
     queued.length = 0;
     await after({ ...turn, turnId: "turn-3" }, context);
     assert.equal(messages.length, 3);
@@ -225,13 +237,14 @@ test("Mission continuation requests another turn only for the active run", async
     queued.push({ id: racing.continuationMessageId! }, { id: "human-prompt" });
     withdrawRace = true;
     assert.equal((await control({ agentId: agent.id, action: "cancel", runId: racing.id }, context)).status, "cancelled");
-    assert.deepEqual(queued, [{ id: "human-prompt" }]);
+    assert.equal(queued.length, 0);
     queued.length = 0;
     const interrupted = await control({ agentId: agent.id, action: "start", workId: item.id }, context);
     queued.push({ id: interrupted.continuationMessageId! });
     withdrawFailure = true;
     const failedCleanup = await control({ agentId: agent.id, action: "cancel", runId: interrupted.id }, context);
     assert.equal(failedCleanup.cleanupPending, true);
+    assert.match(failedCleanup.reason!, /Native queue unavailable/);
     await assert.rejects(control({ agentId: agent.id, action: "start", workId: item.id }, context), /cleanup/);
     withdrawFailure = false;
     withdrawRace = false;
@@ -602,6 +615,10 @@ test("configured collaboration uses native parent, exact role binding and select
   }]);
   const denied = await collaborationTool.execute({ role: "orchestrator", title: "Nested", assignment: "Review" }, context);
   assert.equal(denied.isError, true);
+  metadata[missionRunKey] = { id: "cancelled", workId: "work", status: "cancelled", revision: 1, unchangedTurns: 0, cleanupPending: true };
+  const cancelled = await collaborationTool.execute({ role: "explorer", title: "Late assignment", assignment: "Review" }, context);
+  assert.match(cancelled.text!, /Mission cancelled/);
+  delete metadata[missionRunKey];
   metadata[roleKey] = "conductor";
   const advisory = await collaborationTool.execute({ role: "explorer", title: "Advice", assignment: "Read and summarize" }, context);
   assert.equal(advisory.isError, undefined);

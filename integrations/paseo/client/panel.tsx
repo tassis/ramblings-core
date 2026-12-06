@@ -354,7 +354,7 @@ export function TeamPanel(
   const missionRun = missionRunSchema.safeParse(executionId !== agentId ? linkedRun : rawRun).data;
   const unconfiguredRoles = nodes.filter(node => !node.provider || !node.model).map(node => node.role);
   const deployBlocker = agentStatus !== "idle" ? `Wait for the Conductor to become idle (currently ${agentStatus ?? "loading"}).` :
-    missionRun?.cleanupPending ? "Resolve Mission continuation cleanup first." :
+    missionRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
     missionRun?.status === "running" ? "Pause the current Mission before deploying a new team." :
     !nodes.some(node => node.role === "orchestrator") ? "Add an Orchestrator to the team." :
     unconfiguredRoles.length ? `Choose a harness and model for: ${unconfiguredRoles.join(", ")}.` : "";
@@ -373,7 +373,7 @@ export function TeamPanel(
   const proposal = item?.mission?.proposal;
   const canControlMission = !!agentId && (agentRole === "conductor" || agentRole === "orchestrator");
   const executionBlocker = item && (missionStartBlocker(item) ??
-    (missionRun?.cleanupPending ? "Resolve continuation cleanup first." :
+    (missionRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
       agentStatus !== "idle" ? "Wait until the current agent is idle." :
       agentRole === "conductor" && linkedWork === item.id && executionStatus !== "idle" ? "Wait until the Orchestrator is idle." :
       agentRole === "conductor" && linkedWork !== item.id && missionRun?.status === "paused" ? "Finish or cancel the previous Mission first." : undefined));
@@ -654,18 +654,18 @@ export function TeamPanel(
           </View>
           {agentId && missionRun && (item?.id === missionRun.workId || !works.data?.some(work => work.id === missionRun.workId)) ? (
             <View style={{ gap: 4, padding: 8 }}>
-              <Text style={text}>Mission execution: {missionRun.status}</Text>
+              <Text style={text}>Mission execution: {missionRun.status === "cancelled" && missionRun.cleanupPending ? "cancellation pending" : missionRun.status}</Text>
               {missionRun.reason ? <Text style={muted}>{missionRun.reason}</Text> : null}
               {missionRun.cleanupPending ? <>
-                <Text style={muted}>Queued continuation cleanup is pending.</Text>
-                {button("Retry continuation cleanup", () => missionControl.mutate("cleanup"), missionControl.isPending)}
+                <Text style={muted}>{missionRun.status === "cancelled" ? "Stopping the execution team is incomplete. Retry cancellation." : "Queued continuation cleanup is pending."}</Text>
+                {button(missionRun.status === "cancelled" ? "Retry cancellation" : "Retry continuation cleanup", () => missionControl.mutate("cleanup"), missionControl.isPending)}
               </> : null}
               {missionRun.status === "running" ? <>
                 {button("Pause after current turn", () => missionControl.mutate("pause"), missionControl.isPending)}
                 {button("Recover interrupted run", () => missionControl.mutate("recover"), missionControl.isPending || !["idle", "closed", "error"].includes(executionStatus ?? ""))}
               </> : null}
               {missionRun.status === "running" || missionRun.status === "paused"
-                ? button("Cancel continuation", () => missionControl.mutate("cancel"), missionControl.isPending)
+                ? button("Cancel Mission", () => missionControl.mutate("cancel"), missionControl.isPending)
                 : null}
             </View>
           ) : null}

@@ -9,6 +9,7 @@ import { draftEditRpc } from "../shared/contract";
 import { draftWork } from "./drafting";
 import { checkPrimaryPolicy, checkWorkerPolicy } from "./permissions";
 import { hasBlockedRemainingTasks, missionStartBlocker } from "../shared/mission-state";
+import { beginTeamStop, endTeamStop, stopNativeTeam, teamKey, teamSerial, teamStopping } from "./team-stop";
 
 function validateModel(agent: PaseoAgent) {
   const saved = agent.metadata?.[roleConfigKey];
@@ -57,7 +58,7 @@ export function registerMissionExecution(server: PluginServerContext) {
           const current = (await handle.refresh())?.agent;
           const run = current && runOf(current);
           if (current && run?.status === "running")
-            await settle(handle, current, run, "paused", "Auto execution is off; review and resume explicitly");
+            await settle(handle, current, run, "paused", "Auto execution is off; review and resume explicitly", paseo);
         });
       }
       cursor = page.pageInfo.nextCursor ?? undefined;
@@ -97,15 +98,17 @@ export function registerMissionExecution(server: PluginServerContext) {
   }
 
   async function dispatch(agent: PaseoAgentHandle, run: MissionRun) {
-    run = { ...run, continuationMessageId: randomUUID(), activeTurnId: undefined };
-    await save(agent, run);
-    try {
-      if (stopped) throw new Error("Mission integration stopped");
-      await agent.send(continuation(run.workId), { activeTurnBehavior: "queue", messageId: run.continuationMessageId });
-    } catch (error) {
-      return stopContinuation(agent, run, "paused", `Continuation failed: ${String(error)}`);
-    }
-    return run;
+    return teamSerial(teamKey({ id: agent.id }), async () => {
+      run = { ...run, continuationMessageId: randomUUID(), activeTurnId: undefined };
+      await save(agent, run);
+      try {
+        if (stopped || teamStopping(teamKey({ id: agent.id }))) throw new Error("Mission execution is stopping");
+        await agent.send(continuation(run.workId), { activeTurnBehavior: "queue", messageId: run.continuationMessageId });
+      } catch (error) {
+        return stopContinuation(agent, run, "paused", `Continuation failed: ${String(error)}`);
+      }
+      return run;
+    });
   }
 
   async function stopContinuation(handle: PaseoAgentHandle, run: MissionRun, status: "paused" | "cancelled" | "completed", reason?: string) {
@@ -128,15 +131,29 @@ export function registerMissionExecution(server: PluginServerContext) {
     }
   }
 
-  async function settle(handle: PaseoAgentHandle, agent: PaseoAgent, run: MissionRun, status: "paused" | "cancelled", reason: string) {
-    try {
-      const work = showWork(agent.cwd, run.workId);
-      if (work.status === "completed")
-        return stopContinuation(handle, { ...run, revision: work.revision }, "completed");
-    } catch (error) {
-      console.error("Mission completion reconciliation failed", error);
+  async function settle(handle: PaseoAgentHandle, agent: PaseoAgent, run: MissionRun, status: "paused" | "cancelled", reason: string, paseo: PaseoApi) {
+    if (status === "paused") {
+      try {
+        const work = showWork(agent.cwd, run.workId);
+        if (work.status === "completed")
+          return stopContinuation(handle, { ...run, revision: work.revision }, "completed");
+      } catch (error) {
+        console.error("Mission completion reconciliation failed", error);
+      }
+      return stopContinuation(handle, run, status, reason);
     }
-    return stopContinuation(handle, run, status, reason);
+    const key = teamKey(agent);
+    beginTeamStop(key);
+    const pending = { ...run, status: "cancelled" as const, reason, cleanupPending: true };
+    try {
+      await save(handle, pending);
+      await stopNativeTeam(agent, paseo);
+      const result = await save(handle, { ...pending, activeTurnId: undefined, cleanupPending: false });
+      endTeamStop(key);
+      return result;
+    } catch (error) {
+      return save(handle, { ...pending, reason: String(error) });
+    }
   }
 
   async function recover(handle: PaseoAgentHandle, agent: PaseoAgent, run: MissionRun) {
@@ -162,7 +179,9 @@ export function registerMissionExecution(server: PluginServerContext) {
       if (action === "cleanup") {
         if (!previous || previous.status === "running" || !previous.cleanupPending)
           throw new Error("No pending continuation cleanup");
-        return stopContinuation(handle, previous, previous.status, previous.reason);
+        return previous.status === "cancelled"
+          ? teamSerial(teamKey(agent), () => settle(handle, agent, previous, "cancelled", previous.reason ?? "Execution stopped", paseo))
+          : stopContinuation(handle, previous, previous.status, previous.reason);
       }
       if (action === "recover") {
         if (!previous || previous.status !== "running") throw new Error("No running Mission to recover");
@@ -171,8 +190,11 @@ export function registerMissionExecution(server: PluginServerContext) {
         return recover(handle, agent, previous);
       }
       if (action !== "start") {
-        if (!previous || previous.status === "completed" || previous.status === "cancelled") throw new Error("No unfinished Mission run");
-        return settle(handle, agent, previous, action === "pause" ? "paused" : "cancelled", "User requested " + action);
+        if (!previous || previous.status === "completed" || (previous.status === "cancelled" && (action !== "cancel" || !previous.cleanupPending)))
+          throw new Error("No unfinished Mission run");
+        return action === "cancel"
+          ? teamSerial(teamKey(agent), () => settle(handle, agent, previous, "cancelled", "User requested cancel", paseo))
+          : settle(handle, agent, previous, "paused", "User requested pause", paseo);
       }
       if (agent.metadata?.[roleKey] !== "orchestrator") throw new Error("Select an Orchestrator agent");
       if (agent.metadata?.[retiredExecutionKey]) throw new Error("This execution was replaced; use the current Orchestrator");
@@ -478,7 +500,7 @@ export function registerMissionExecution(server: PluginServerContext) {
       const current = (await handle.refresh())?.agent;
       const run = current && runOf(current);
       if (run?.id === eventRun.id && run.status === "running")
-        await settle(handle, current!, run, "paused", "Agent session closed; reopen and resume explicitly");
+        await settle(handle, current!, run, "paused", "Agent session closed; reopen and resume explicitly", paseo);
     });
   });
 
@@ -511,16 +533,17 @@ export function registerMissionExecution(server: PluginServerContext) {
         return recover(handle, current, run);
       if (run.status === "running" && run.activeTurnId !== turnId) {
         if (current.status === "idle" && !run.activeTurnId)
-          await settle(handle, current, run, "paused", "Unexpected native turn completion; inspect and resume");
+          await settle(handle, current, run, "paused", "Unexpected native turn completion; inspect and resume", paseo);
         return;
       }
       const next = { ...run, lastTurnId: turnId, handledTurnIds: [...(run.handledTurnIds ?? []), turnId] };
-      if (run.status === "paused" || run.status === "cancelled") {
+      if (run.status === "cancelled") return;
+      if (run.status === "paused") {
         if (current.metadata?.[workKey] !== run.workId) return;
-        await settle(handle, current, next, run.status, run.reason ?? "Execution stopped");
+        await settle(handle, current, next, run.status, run.reason ?? "Execution stopped", paseo);
         return;
       }
-      const pause = (reason: string) => settle(handle, current, next, "paused", reason);
+      const pause = (reason: string) => settle(handle, current, next, "paused", reason, paseo);
       if (current.metadata?.[workKey] !== run.workId) return pause("Work Item binding changed");
       const reason = outcomeReason(outcome);
       if (reason) return pause(reason);
@@ -567,7 +590,7 @@ export function registerMissionExecution(server: PluginServerContext) {
       const run = current && runOf(current);
       if (!current || current.metadata?.[roleKey] !== "orchestrator" || run?.status !== "running")
         return { isError: true, text: "No running Mission for this agent" };
-      const result = await settle(handle, current, run, "paused", reason);
+      const result = await settle(handle, current, run, "paused", reason, paseo);
       return { text: `Mission ${result.status}${result.cleanupPending ? "; native queue cleanup pending" : ""}${result.reason ? ": " + result.reason : ""}` };
     }),
   });
