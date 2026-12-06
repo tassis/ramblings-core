@@ -377,13 +377,15 @@ export function TeamPanel(
   const mission = item?.mission?.confirmed?.at(-1);
   const proposal = item?.mission?.proposal;
   const canControlMission = !!agentId && (agentRole === "conductor" || agentRole === "orchestrator");
+  const previousWork = works.data?.find(work => work.id === missionRun?.workId);
+  const previousClosed = previousWork?.status === "archived" || previousWork?.status === "completed";
   const [reassessment, setReassessment] = useState<string | null>(null);
   const executionBlocker = item && (missionStartBlocker(item, reassessment !== null) ??
     (missionRun?.cleanupPending ? "Resolve pending Mission cleanup first." :
       executionAttention === "permission" && (executionId === agentId ? boundWork : linkedWork) === item.id ? "Resolve the native provider permission request first." :
       agentStatus !== "idle" ? "Wait until the current agent is idle." :
       agentRole === "conductor" && linkedWork === item.id && executionStatus !== "idle" ? "Wait until the Orchestrator is idle." :
-      agentRole === "conductor" && linkedWork !== item.id && missionRun?.status === "paused" ? "Finish or cancel the previous Mission first." : undefined));
+      agentRole === "conductor" && linkedWork !== item.id && missionRun?.status === "paused" && !previousClosed ? "Finish or cancel the previous Mission first." : undefined));
   const [workEditor, setWorkEditor] = useState<(WorkEditorValue & { workId: string; revision: number }) | null>(null);
   const [workEditorError, setWorkEditorError] = useState("");
   const openWorkEditor = (editor: WorkEditorValue) => {
@@ -683,7 +685,7 @@ export function TeamPanel(
           </View>
           {agentId && missionRun && (item?.id === missionRun.workId || !works.data?.some(work => work.id === missionRun.workId)) ? (
             <View style={{ gap: 4, padding: 8 }}>
-              <Text style={text}>Mission execution: {missionRun.status === "cancelled" && missionRun.cleanupPending ? "cancellation pending" : missionRun.status}</Text>
+              <Text style={text}>Mission execution: {previousClosed && !missionRun.cleanupPending ? previousWork!.status : missionRun.status === "cancelled" && missionRun.cleanupPending ? "cancellation pending" : missionRun.status}</Text>
               {missionRun.reason ? <Text style={muted}>{missionRun.reason}</Text> : null}
               {missionRun.cleanupPending ? <>
                 <Text style={muted}>{missionRun.status === "cancelled" ? "Stopping the execution team is incomplete. Retry cancellation." : "Queued continuation cleanup is pending."}</Text>
@@ -693,7 +695,7 @@ export function TeamPanel(
                 {button("Pause after current turn", () => missionControl.mutate("pause"), missionControl.isPending)}
                 {button("Recover interrupted run", () => missionControl.mutate("recover"), missionControl.isPending || !["idle", "closed", "error"].includes(executionStatus ?? ""))}
               </> : null}
-              {missionRun.status === "running" || missionRun.status === "paused"
+              {(!previousClosed || missionRun.cleanupPending) && (missionRun.status === "running" || missionRun.status === "paused")
                 ? button("Cancel Mission", () => missionControl.mutate("cancel"), missionControl.isPending)
                 : null}
             </View>

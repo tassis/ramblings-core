@@ -365,6 +365,11 @@ export function registerMissionExecution(server: PluginServerContext) {
         throw new Error("Wait until the Conductor is idle");
       const queue = await parent.queue.list();
       if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
+      const work = showWork(agent.cwd, workId);
+      if (reassessment && !work.checklist?.some(task => task.status === "blocked"))
+        throw new Error("No blocked task to reassess");
+      if (work.revision !== revision || missionStartBlocker(work, !!reassessment))
+        throw new Error("Review the current confirmed Mission before starting execution");
       const linked = agent.metadata?.[executionAgentKey];
       let existing = typeof linked === "string" ? (await paseo.agents.ref(linked).refresh())?.agent : undefined;
       if (existing?.archivedAt || existing?.metadata?.[retiredExecutionKey]) existing = undefined;
@@ -377,15 +382,12 @@ export function registerMissionExecution(server: PluginServerContext) {
         if (existing && !existing.archivedAt) {
           if (existing.metadata?.[workKey] === workId && runOf(existing)) return linked;
           const run = runOf(existing);
-          if (run?.status === "running" || run?.status === "paused" || run?.cleanupPending)
+          const previousClosed = run?.status === "paused" &&
+            ["archived", "completed"].includes(showWork(existing.cwd, run.workId).status);
+          if (run?.status === "running" || (run?.status === "paused" && !previousClosed) || run?.cleanupPending)
             throw new Error("Finish or cancel the linked execution before starting another Mission");
         }
       }
-      const work = showWork(agent.cwd, workId);
-      if (reassessment && !work.checklist?.some(task => task.status === "blocked"))
-        throw new Error("No blocked task to reassess");
-      if (work.revision !== revision || missionStartBlocker(work, !!reassessment))
-        throw new Error("Review the current confirmed Mission before starting execution");
       const projectTeam = agent.metadata?.[projectTeamKey];
       const team = projectTeam ? readProjectTeam(agent.cwd) : undefined;
       if (team && (team.id !== projectTeam || !team.overridden))
@@ -399,13 +401,19 @@ export function registerMissionExecution(server: PluginServerContext) {
         continuationMessageId: randomUUID(),
       };
       if (existing && !existing.archivedAt) {
-        if (existing.status !== "idle" || existing.pendingPermissions.length ||
-            JSON.stringify(existing.metadata?.[roleConfigKey]) !== JSON.stringify(node) ||
-            (node.modeId && existing.currentModeId !== node.modeId) ||
-            (existing.metadata?.[projectTeamKey] ?? null) !== (team?.id ?? null))
-          throw new Error("The deployed Orchestrator is busy or uses a different preset");
         const handle = paseo.agents.ref(existing.id);
         return serial(existing.id, async () => {
+          const current = (await handle.refresh())?.agent;
+          const previous = current && runOf(current);
+          if (!current || current.archivedAt || current.metadata?.[retiredExecutionKey] ||
+              current.status !== "idle" || current.pendingPermissions.length || current.activeTurn || current.backgroundWork?.count ||
+              JSON.stringify(current.metadata?.[roleConfigKey]) !== JSON.stringify(node) ||
+              (node.modeId && current.currentModeId !== node.modeId) ||
+              (current.metadata?.[projectTeamKey] ?? null) !== (team?.id ?? null))
+            throw new Error("The deployed Orchestrator is busy or uses a different preset");
+          if (previous?.cleanupPending || previous?.status === "running" ||
+              (previous?.status === "paused" && !["archived", "completed"].includes(showWork(current.cwd, previous.workId).status)))
+            throw new Error("Finish or cancel the linked execution before starting another Mission");
           const queue = await handle.queue.list();
           if (queue.held || queue.items.length) throw new Error("Resolve queued messages first");
           await handle.setMetadata({ [workKey]: workId });
