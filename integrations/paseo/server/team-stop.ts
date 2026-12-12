@@ -1,4 +1,4 @@
-import type { PaseoApi, PaseoAgent } from "./paseo-types";
+import type { PaseoApi, PaseoAgent, PaseoAgentHandle } from "./paseo-types";
 import { missionRunKey, missionRunSchema, roleKey } from "../shared/contract";
 import { projectIdentity } from "./core";
 import { existsSync } from "node:fs";
@@ -89,6 +89,20 @@ function retryable(error: unknown) {
   return `Retryable native team stop failure: ${String(error)}`;
 }
 
+async function listBackgroundForStop(handle: PaseoAgentHandle, agent: PaseoAgent) {
+  try {
+    return await handle.backgroundWork.list();
+  } catch (error) {
+    // Paseo has no provider inventory for a closed runtime. Daemon-owned
+    // background work remains visible through its summary and inventory.
+    if (agent.status === "closed" && !agent.activeTurn &&
+        !agent.pendingPermissions.length && !agent.backgroundWork?.count &&
+        String(error).includes("Background work inventory is unavailable"))
+      return [];
+    throw error;
+  }
+}
+
 /**
  * Stop only the requested native team. Sessions are reloaded, not archived;
  * unrelated agents and sessions are never touched.
@@ -149,7 +163,7 @@ export async function stopNativeTeam(root: PaseoAgent, paseo: PaseoApi) {
         }));
       }
       let items: Awaited<ReturnType<typeof handle.backgroundWork.list>> = [];
-      await attempt("list background work", async () => { items = await handle.backgroundWork.list(); });
+      await attempt("list background work", async () => { items = await listBackgroundForStop(handle, current); });
       for (const item of [...items]) {
         await attempt(`stop background work ${item.id}`, async () => {
           if (item.canStop === false) throw new Error("background work is not stoppable");
@@ -173,10 +187,10 @@ export async function stopNativeTeam(root: PaseoAgent, paseo: PaseoApi) {
         const verified = (await handle.refresh())?.agent;
         if (!verified) throw new Error("agent disappeared during native team stop");
         if (verified.archivedAt) return;
-        const remainingBackground = await handle.backgroundWork.list();
+        const remainingBackground = await listBackgroundForStop(handle, verified);
         const remainingQueue = await handle.queue.list();
         if (!["idle", "closed", "error"].includes(verified.status) || verified.activeTurn ||
-            verified.pendingPermissions.length || remainingBackground.length || remainingQueue.items.length)
+            verified.pendingPermissions.length || remainingBackground.length || remainingQueue.items.length || remainingQueue.held)
           throw new Error("native work remains after stop");
       };
       try {

@@ -18,6 +18,7 @@ test("Mission cancellation interrupts the entire native subtree without touching
   const background = new Map([["grandchild", [{ id: "job", canStop: true }]]]);
   const queues = new Map([["child", [{ id: "queued-task" }]]]);
   let transientInventoryFailures = 0;
+  let closedInventoryUnavailable = false;
   Object.assign(agents.get("child")!, { pendingPermissions: [{ id: "pending-approval" }] });
   const paseo = {
     agents: {
@@ -50,6 +51,8 @@ test("Mission cancellation interrupts the entire native subtree without touching
         },
         backgroundWork: {
           list: async () => {
+            if (closedInventoryUnavailable && agents.get(id)?.status === "closed")
+              throw new Error("Background work inventory is unavailable");
             if (id === "root" && transientInventoryFailures > 0) {
               transientInventoryFailures--;
               throw new Error("Background work inventory temporarily unavailable");
@@ -82,4 +85,11 @@ test("Mission cancellation interrupts the entire native subtree without touching
   await assert.rejects(stopNativeTeam(agents.get("root") as unknown as PaseoAgent, paseo), /root: verify stopped:.*inventory/);
   await stopNativeTeam(agents.get("root") as unknown as PaseoAgent, paseo);
   assert.equal(agents.get("unrelated")?.status, "running");
+  agents.get("child")!.status = "closed";
+  closedInventoryUnavailable = true;
+  queues.set("child", [{ id: "closed-queued-task" }]);
+  await stopNativeTeam(agents.get("root") as unknown as PaseoAgent, paseo);
+  assert.ok(withdrawn.includes("closed-queued-task"));
+  Object.assign(agents.get("child")!, { backgroundWork: { count: 1 } });
+  await assert.rejects(stopNativeTeam(agents.get("root") as unknown as PaseoAgent, paseo), /Background work inventory is unavailable/);
 });
