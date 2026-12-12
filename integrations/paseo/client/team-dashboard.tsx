@@ -5,28 +5,25 @@ import { ProviderIcon, Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { missionRunSchema, missionRunKey, roleKey, retiredExecutionKey } from "../shared/contract";
 import { layoutTeam, reviewPairs, type GraphEdge } from "./team-graph-layout";
+import { teamAgentStatus } from "./team-status";
+import { useTeamWaiting } from "./use-team-waiting";
 
-function AgentCard({ agentRef, theme, detailed, openAgent, pulse }: { agentRef: AgentRef; theme: PluginTheme; detailed: boolean; openAgent?: (id: string) => void; pulse: Animated.Value }) {
+function AgentCard({ agentRef, theme, detailed, openAgent, pulse, waitingOn = 0 }: { agentRef: AgentRef; theme: PluginTheme; detailed: boolean; openAgent?: (id: string) => void; pulse: Animated.Value; waitingOn?: number }) {
   const agent = useAgent(agentRef);
   if (!agent) return null;
   const { colors } = theme;
   const role = agent.metadata[roleKey];
   const canOpen = role === "orchestrator" && !!openAgent && !agent.metadata[retiredExecutionKey];
   const run = missionRunSchema.safeParse(agent.metadata[missionRunKey]).data;
-  const status = agent.attentionReason === "permission" ? "Permission needed"
-    : agent.status === "running" ? "Running"
-    : agent.status === "error" ? "Error"
-    : agent.status === "closed" ? "Closed"
-    : run?.status === "completed" ? "Completed"
-    : agent.attentionReason === "finished" ? "Ready to review"
-    : agent.status === "initializing" ? "Starting" : "Idle";
-  const statusColor = agent.attentionReason === "permission" ? colors.statusWarning
-    : agent.status === "error" ? colors.statusDanger
-    : agent.status === "running" ? colors.statusSuccess
-    : status === "Completed" || status === "Ready to review" ? colors.statusSuccess : colors.foregroundMuted;
+  const status = teamAgentStatus(agent, run?.status === "completed", waitingOn);
+  const statusLabel = status === "Waiting" ? `Waiting (${waitingOn})` : status;
+  const statusColor = status === "Permission needed" ? colors.statusWarning
+    : status === "Error" ? colors.statusDanger
+    : status === "Waiting" ? colors.accent
+    : status === "Running" || status === "Completed" || status === "Ready to review" ? colors.statusSuccess : colors.foregroundMuted;
   return (
     <View style={{ flex: 1, position: "relative" }}>
-    <Pressable accessibilityRole={canOpen ? "button" : undefined} accessibilityLabel={`${canOpen ? "Open " : ""}${agent.title ?? agent.id}, ${status}`}
+    <Pressable accessibilityRole={canOpen ? "button" : undefined} accessibilityLabel={`${canOpen ? "Open " : ""}${agent.title ?? agent.id}, ${statusLabel}`}
       disabled={!canOpen} onPress={() => { if (canOpen) openAgent?.(agent.id); }}
       style={{ flex: 1, padding: 10, gap: 5, borderRadius: 9, borderWidth: 1, borderColor: colors.border,
         borderLeftWidth: 3, borderLeftColor: statusColor, backgroundColor: colors.surface0 }}>
@@ -43,13 +40,15 @@ function AgentCard({ agentRef, theme, detailed, openAgent, pulse }: { agentRef: 
       </View>
       <Text selectable={false} numberOfLines={1} style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>{agent.title ?? agent.id.slice(0, 8)}</Text>
       <Text selectable={false} numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{agent.model ?? agent.provider}</Text>
-      <Text selectable={false} numberOfLines={1} style={{ color: statusColor, fontSize: 11 }}>{status}{detailed && agent.currentModeId ? ` · ${agent.currentModeId}` : ""}</Text>
+      <Text selectable={false} numberOfLines={1} style={{ color: statusColor, fontSize: 11 }}>{statusLabel}{detailed && agent.currentModeId ? ` · ${agent.currentModeId}` : ""}</Text>
     </Pressable>
     </View>
   );
 }
 
 export function TeamDashboard({ workspaceId, rootAgentId, linkedExecutionId, linkedWorkspaceId, host, theme, navigation, layout }: Pick<PluginWorkspacePanelProps, "workspaceId" | "host" | "theme" | "navigation" | "layout"> & { rootAgentId?: string; linkedExecutionId?: string; linkedWorkspaceId?: string }) {
+  const workspaceWaiting = useTeamWaiting(host.id, workspaceId);
+  const linkedWaiting = useTeamWaiting(host.id, linkedWorkspaceId === workspaceId ? undefined : linkedWorkspaceId);
   const [showClosed, setShowClosed] = useState(false);
   const [showDisplaySettings, setShowDisplaySettings] = useState(false);
   const [detailed, setDetailed] = useState(!layout.compact);
@@ -163,7 +162,7 @@ export function TeamDashboard({ workspaceId, rootAgentId, linkedExecutionId, lin
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: 6, marginLeft: "auto", maxWidth: "100%", flexShrink: 1 }}>
           <Text selectable={false} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{agents.length} sessions</Text>
-          {[["Running", colors.statusSuccess], ["Permission", colors.statusWarning], ["Completed", colors.statusSuccess], ["Error", colors.statusDanger]].map(([label, color]) => <View key={label} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          {[["Running", colors.statusSuccess], ["Waiting", colors.accent], ["Permission", colors.statusWarning], ["Completed", colors.statusSuccess], ["Error", colors.statusDanger]].map(([label, color]) => <View key={label} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <Animated.View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color, opacity: label === "Running" && hasRunning ? pulse.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 0.3, 1] }) : 1 }} />
             <Text selectable={false} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
           </View>)}
@@ -209,7 +208,7 @@ export function TeamDashboard({ workspaceId, rootAgentId, linkedExecutionId, lin
               <View style={{ position: "absolute", left: x, top, height: bottom - top, borderLeftWidth: 1, borderColor: colors.accent, borderStyle: "dashed" }} />
             </View>;
           })}
-          {agents.map(ref => <View key={ref.key} style={{ position: "absolute", ...graph.positions.get(ref.id)! }}><AgentCard agentRef={ref} theme={theme} detailed={detailed} openAgent={openAgent} pulse={pulse} /></View>)}
+          {agents.map(ref => <View key={ref.key} style={{ position: "absolute", ...graph.positions.get(ref.id)! }}><AgentCard agentRef={ref} theme={theme} detailed={detailed} openAgent={openAgent} pulse={pulse} waitingOn={workspaceWaiting?.get(ref.id) ?? linkedWaiting?.get(ref.id)} /></View>)}
         </View>
         <View style={{ position: "absolute", right: 10, bottom: 10, flexDirection: "row", alignItems: "center", gap: 4, padding: 4, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border, borderRadius: 8, elevation: 3 }}>
           {toggle("−", false, () => changeZoom(-0.1))}

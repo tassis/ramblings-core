@@ -30,9 +30,12 @@ development before the release is published.
 
 - Open **Ramblings** from the workspace Command Center or Explorer.
 - The Team dashboard shows deployed native agent relationships, actual status,
-  model, and mode. Conductor is the user's primary discussion Session and is
-  excluded from the team member tree. Graph uses Dagre for placement and
-  React Native cards with solid native delegation edges. Click the live
+  model, and mode. An idle agent with native work still pending shows
+  **Waiting** with a count. Older Paseo hosts that do not report the native
+  waiting count only show reported background work. Conductor is the user's
+  primary discussion Session and is excluded from the team member tree. Graph
+  uses Dagre for placement and React Native cards with solid native delegation
+  edges. Click the live
   Orchestrator card to open its native session; other roles are status cards.
   Drag the canvas to pan, scroll to zoom on web, or use its bottom-right
   zoom controls and Fit to reset the view. The Work button opens a floating drawer without resizing
